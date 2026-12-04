@@ -1,4 +1,4 @@
-/* ESPNOW Broadcast-Only Example with NVS-stored PSK and epoch
+/* ESPNOW Broadcast-Only Example with NVS config and AT commands
 
    This example code is in the Public Domain (or CC0 licensed, at your option.)
 
@@ -8,46 +8,57 @@
 */
 
 /*
-   This example only SENDS broadcast ESPNOW data.
-   - All receive callbacks and parsing are removed.
-   - PSK and epoch are loaded from NVS into RAM at startup
-     (not compiled in, not yet used in the packet — reserved for
-     application-layer HMAC authentication later).
+   - Only SENDS broadcast ESPNOW frames (all receive code removed).
+   - Broadcast is triggered by an external interrupt (ISR), not polled.
+   - The frame (payload + HMAC hash) is PRE-COMPUTED and cached in RAM.
+     The ISR path only does: xQueueSendFromISR -> task wakes ->
+     esp_now_send(cached frame). No HMAC is computed on the ISR path.
+   - The cache is rebuilt (HMAC re-computed in task context) only when
+     parameters change: after each send (counter++), or after an AT
+     command modifies the config.
    - Broadcast frames are NOT encrypted at the ESP-NOW link layer.
+   - All config lives in RAM (device_cfg_t), loaded from NVS at boot,
+     saved back to NVS only on shutdown.
 */
 #include <stdlib.h>
 #include <string.h>
-#include <assert.h>
 #include "freertos/FreeRTOS.h"
-#include "freertos/semphr.h"
+#include "freertos/queue.h"
+#include "esp_attr.h"
 #include "nvs_flash.h"
-#include "esp_random.h"
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_now.h"
+#include "psa/crypto.h"
 #include "espnow_example.h"
 #include "nvs_storage.h"
-
-#define ESPNOW_MAXDELAY 512
+#include "broadcast.h"
+#include "at_cmd.h"
 
 static const char *TAG = "espnow_example";
 
-static QueueHandle_t s_espnow_queue = NULL;
+/* Trigger queue: ISR posts here, broadcast task consumes */
+static QueueHandle_t s_trig_queue = NULL;
+
+/* Spinlock protecting s_cfg (single-core C5: critical section = IRQs off) */
+static portMUX_TYPE s_cfg_lock = portMUX_INITIALIZER_UNLOCKED;
+
+/* Pre-computed frame cache, protected by s_frame_lock.
+ * The ISR-triggered path sends this directly — no HMAC on the hot path. */
+static portMUX_TYPE s_frame_lock = portMUX_INITIALIZER_UNLOCKED;
+static uint8_t s_frame[BCAST_FRAME_MAX];
+static int s_frame_len = 0;
 
 static uint8_t s_broadcast_mac[ESP_NOW_ETH_ALEN] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
-static uint16_t s_seq_num = 0;
 
-/* PSK and epoch loaded from NVS at startup (reserved for HMAC use later) */
-static uint8_t s_psk[PSK_LEN];
-static uint32_t s_epoch = 0;
-
-static void espnow_deinit(example_espnow_send_param_t *send_param);
+/* Global runtime config — loaded from NVS, modified by AT commands, saved on shutdown */
+static device_cfg_t s_cfg;
 
 /* WiFi should start before using ESPNOW */
-static void wifi_init(void)
+static void wifi_init(uint8_t channel)
 {
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
@@ -56,160 +67,147 @@ static void wifi_init(void)
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
     ESP_ERROR_CHECK(esp_wifi_set_mode(ESPNOW_WIFI_MODE));
     ESP_ERROR_CHECK(esp_wifi_start());
-    ESP_ERROR_CHECK(esp_wifi_set_channel(CONFIG_ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE));
+    ESP_ERROR_CHECK(esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE));
 
 #if CONFIG_ESPNOW_ENABLE_LONG_RANGE
     ESP_ERROR_CHECK(esp_wifi_set_protocol(ESPNOW_WIFI_IF, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N | WIFI_PROTOCOL_LR));
 #endif
 }
 
-/* Send callback — called in WiFi task, just post status to our queue */
-static void espnow_send_cb(const esp_now_send_info_t *tx_info, esp_now_send_status_t status)
+/* Rebuild the pre-computed frame cache from current s_cfg.
+ * Called in TASK context only (HMAC is not ISR-safe and takes time).
+ * Safe to call from AT task or broadcast task. */
+static void rebuild_frame_cache(void)
 {
-    if (tx_info == NULL) {
-        ESP_LOGE(TAG, "Send cb arg error");
+    device_cfg_t snap;
+    uint8_t tmp[BCAST_FRAME_MAX];
+
+    /* Snapshot cfg under critical section */
+    portENTER_CRITICAL(&s_cfg_lock);
+    memcpy(&snap, &s_cfg, sizeof(snap));
+    portEXIT_CRITICAL(&s_cfg_lock);
+
+    /* Compute frame (HMAC) outside the critical section */
+    int len = bcast_build_frame(&snap, tmp);
+    if (len <= 0) {
+        ESP_LOGE(TAG, "Frame build failed");
         return;
     }
 
-    esp_now_send_status_t evt = status;
-    if (xQueueSend(s_espnow_queue, &evt, ESPNOW_MAXDELAY) != pdTRUE) {
-        ESP_LOGW(TAG, "Send queue fail");
+    /* Publish to cache under critical section */
+    portENTER_CRITICAL(&s_frame_lock);
+    memcpy(s_frame, tmp, len);
+    s_frame_len = len;
+    portEXIT_CRITICAL(&s_frame_lock);
+}
+
+/* Send the cached frame. Called in task context (esp_now_send not ISR-safe).
+ * Returns frame length (>0) or -1 on error. */
+static int send_cached_frame(void)
+{
+    uint8_t buf[BCAST_FRAME_MAX];
+    int len;
+
+    portENTER_CRITICAL(&s_frame_lock);
+    len = s_frame_len;
+    if (len > 0) memcpy(buf, s_frame, len);
+    portEXIT_CRITICAL(&s_frame_lock);
+
+    if (len <= 0) return -1;
+
+    ESP_LOGI(TAG, "Broadcast frame_len=%d epoch=%lu counter=%d gro=%d",
+             len, (unsigned long)s_cfg.epoch, s_cfg.counter, s_cfg.gro);
+
+    if (esp_now_send(s_broadcast_mac, buf, len) != ESP_OK) {
+        ESP_LOGE(TAG, "Send error");
+        return -1;
+    }
+    return len;
+}
+
+/* Common post-send step: counter++ and rebuild cache for the NEXT frame.
+ * Called in task context after a frame has been sent. */
+static void after_send(void)
+{
+    portENTER_CRITICAL(&s_cfg_lock);
+    s_cfg.counter = (uint8_t)(s_cfg.counter + 1);
+    portEXIT_CRITICAL(&s_cfg_lock);
+    rebuild_frame_cache();
+}
+
+/* ISR-safe trigger: call from GPIO interrupt handler to send one broadcast.
+ * The frame is already pre-computed — this path only posts an event. */
+void IRAM_ATTR espnow_trigger_broadcast(void)
+{
+    if (s_trig_queue == NULL) return;
+    BaseType_t higher_prio_woke = pdFALSE;
+    uint8_t evt = 1;
+    xQueueSendFromISR(s_trig_queue, &evt, &higher_prio_woke);
+    if (higher_prio_woke) {
+        portYIELD_FROM_ISR();
     }
 }
 
-/* Prepare one broadcast packet into send_param->buffer.
- * Packet layout: [type:1][payload:len-1]. Payload is filled with random bytes for now. */
-static void espnow_data_prepare(example_espnow_send_param_t *send_param)
-{
-    example_espnow_data_t *buf = (example_espnow_data_t *)send_param->buffer;
-
-    assert(send_param->len >= (int)sizeof(example_espnow_data_t));
-
-    buf->type = EXAMPLE_ESPNOW_DATA_BROADCAST;
-    /* Fill payload with random values (placeholder — hash goes here later) */
-    esp_fill_random(buf->payload, send_param->len - sizeof(example_espnow_data_t));
-}
-
+/* Highest-priority broadcast task: woken immediately by ISR trigger.
+ * Sends the cached frame directly (no HMAC on this path), then
+ * increments counter and rebuilds the cache for the next trigger. */
 static void espnow_broadcast_task(void *pvParameter)
 {
-    example_espnow_send_param_t *send_param = (example_espnow_send_param_t *)pvParameter;
-    esp_now_send_status_t status;
+    uint8_t evt;
 
-    vTaskDelay(5000 / portTICK_PERIOD_MS);
-    ESP_LOGI(TAG, "Start sending broadcast data (epoch=%lu)", (unsigned long)s_epoch);
+    ESP_LOGI(TAG, "Broadcast task ready (devid=%d epoch=%lu gro=%d)",
+             s_cfg.devid, (unsigned long)s_cfg.epoch, s_cfg.gro);
 
-    /* Send the first packet */
-    espnow_data_prepare(send_param);
-    if (esp_now_send(send_param->dest_mac, send_param->buffer, send_param->len) != ESP_OK) {
-        ESP_LOGE(TAG, "Initial send error");
-        espnow_deinit(send_param);
-        vTaskDelete(NULL);
+    while (xQueueReceive(s_trig_queue, &evt, portMAX_DELAY) == pdTRUE) {
+        send_cached_frame();   /* hot path: no HMAC, just esp_now_send */
+        after_send();          /* counter++ + rebuild cache (HMAC, task context) */
     }
+}
 
-    while (xQueueReceive(s_espnow_queue, &status, portMAX_DELAY) == pdTRUE) {
-        ESP_LOGD(TAG, "Send cb status=%d", status);
-
-        if (send_param->count > 0) {
-            send_param->count--;
-            if (send_param->count == 0) {
-                ESP_LOGI(TAG, "Send done");
-                espnow_deinit(send_param);
-                vTaskDelete(NULL);
-            }
-        }
-
-        if (send_param->delay > 0) {
-            vTaskDelay(send_param->delay / portTICK_PERIOD_MS);
-        }
-
-        ESP_LOGI(TAG, "Broadcast #%d", s_seq_num++);
-
-        espnow_data_prepare(send_param);
-        if (esp_now_send(send_param->dest_mac, send_param->buffer, send_param->len) != ESP_OK) {
-            ESP_LOGE(TAG, "Send error");
-            espnow_deinit(send_param);
-            vTaskDelete(NULL);
-        }
+/* AT+TEST: send the cached frame once, same as an ISR trigger */
+static int test_send_cached(void)
+{
+    int len = send_cached_frame();
+    if (len > 0) {
+        after_send();
     }
+    return len;
 }
 
 static esp_err_t espnow_init(void)
 {
-    example_espnow_send_param_t *send_param;
-
-    s_espnow_queue = xQueueCreate(ESPNOW_QUEUE_SIZE, sizeof(esp_now_send_status_t));
-    if (s_espnow_queue == NULL) {
-        ESP_LOGE(TAG, "Create queue fail");
+    s_trig_queue = xQueueCreate(ESPNOW_QUEUE_SIZE, sizeof(uint8_t));
+    if (s_trig_queue == NULL) {
+        ESP_LOGE(TAG, "Create trigger queue fail");
         return ESP_FAIL;
     }
 
-    /* Initialize ESPNOW — only register send callback, NO receive callback */
+    /* Initialize ESPNOW — broadcast only, no receive/send callback needed */
     ESP_ERROR_CHECK(esp_now_init());
-    ESP_ERROR_CHECK(esp_now_register_send_cb(espnow_send_cb));
-    /* esp_now_register_recv_cb intentionally NOT called */
 
 #if CONFIG_ESPNOW_ENABLE_POWER_SAVE
     ESP_ERROR_CHECK(esp_now_set_wake_window(CONFIG_ESPNOW_WAKE_WINDOW));
     ESP_ERROR_CHECK(esp_wifi_connectionless_module_set_wake_interval(CONFIG_ESPNOW_WAKE_INTERVAL));
 #endif
 
-    /* NOTE: esp_now_set_pmk() is intentionally NOT called.
-     * Broadcast peers cannot be encrypted at the ESP-NOW link layer.
-     * PSK from NVS is reserved for application-layer HMAC. */
+    /* NOTE: esp_now_set_pmk() intentionally NOT called.
+     * Broadcast cannot be encrypted at the ESP-NOW link layer;
+     * PSK is used only for application-layer HMAC in the frame. */
 
     /* Add broadcast peer (encrypt = false, mandatory for broadcast) */
-    esp_now_peer_info_t *peer = malloc(sizeof(esp_now_peer_info_t));
-    if (peer == NULL) {
-        ESP_LOGE(TAG, "Malloc peer fail");
-        vQueueDelete(s_espnow_queue);
-        s_espnow_queue = NULL;
-        esp_now_deinit();
-        return ESP_FAIL;
-    }
-    memset(peer, 0, sizeof(esp_now_peer_info_t));
-    peer->channel  = CONFIG_ESPNOW_CHANNEL;
-    peer->ifidx    = ESPNOW_WIFI_IF;
-    peer->encrypt  = false;   /* broadcast must be unencrypted */
-    memcpy(peer->peer_addr, s_broadcast_mac, ESP_NOW_ETH_ALEN);
-    ESP_ERROR_CHECK(esp_now_add_peer(peer));
-    free(peer);
+    esp_now_peer_info_t peer;
+    memset(&peer, 0, sizeof(peer));
+    peer.channel  = s_cfg.wifi_ch;
+    peer.ifidx    = ESPNOW_WIFI_IF;
+    peer.encrypt  = false;
+    memcpy(peer.peer_addr, s_broadcast_mac, ESP_NOW_ETH_ALEN);
+    ESP_ERROR_CHECK(esp_now_add_peer(&peer));
 
-    /* Allocate send parameters */
-    send_param = malloc(sizeof(example_espnow_send_param_t));
-    if (send_param == NULL) {
-        ESP_LOGE(TAG, "Malloc send_param fail");
-        vQueueDelete(s_espnow_queue);
-        s_espnow_queue = NULL;
-        esp_now_deinit();
-        return ESP_FAIL;
-    }
-    memset(send_param, 0, sizeof(example_espnow_send_param_t));
-    send_param->count  = CONFIG_ESPNOW_SEND_COUNT;
-    send_param->delay  = CONFIG_ESPNOW_SEND_DELAY;
-    send_param->len    = CONFIG_ESPNOW_SEND_LEN;
-    send_param->buffer = malloc(CONFIG_ESPNOW_SEND_LEN);
-    if (send_param->buffer == NULL) {
-        ESP_LOGE(TAG, "Malloc buffer fail");
-        free(send_param);
-        vQueueDelete(s_espnow_queue);
-        s_espnow_queue = NULL;
-        esp_now_deinit();
-        return ESP_FAIL;
-    }
-    memcpy(send_param->dest_mac, s_broadcast_mac, ESP_NOW_ETH_ALEN);
-
-    xTaskCreate(espnow_broadcast_task, "espnow_bcast", 4096, send_param, 4, NULL);
+    /* Highest-priority task so ISR trigger is serviced with minimal latency */
+    xTaskCreate(espnow_broadcast_task, "espnow_bcast", 4096, NULL,
+                configMAX_PRIORITIES - 1, NULL);
 
     return ESP_OK;
-}
-
-static void espnow_deinit(example_espnow_send_param_t *send_param)
-{
-    free(send_param->buffer);
-    free(send_param);
-    vQueueDelete(s_espnow_queue);
-    s_espnow_queue = NULL;
-    esp_now_deinit();
 }
 
 void app_main(void)
@@ -222,17 +220,35 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(ret);
 
-    /* Open our NVS namespace and load PSK + epoch into RAM */
+    /* PSA Crypto is required for HMAC-SHA256 (psa_mac_compute) */
+    ESP_ERROR_CHECK(psa_crypto_init());
+
+    /* Open NVS namespace and load ALL config into RAM.
+     * On first boot the Kconfig default PSK is used and written to NVS.
+     * From then on, runtime AT changes live in RAM and are only
+     * persisted by nvs_storage_save_all() on shutdown. */
     ESP_ERROR_CHECK(nvs_storage_init());
+    /* Copy the Kconfig default PSK safely: truncate to PSK_LEN if the
+     * configured string is longer (e.g. stale sdkconfig value).
+     * memcpy + strnlen avoids the -Wstringop-truncation warning. */
+    uint8_t default_psk[PSK_LEN] = {0};
+    size_t psk_str_len = strnlen(CONFIG_ESPNOW_DEFAULT_PSK, PSK_LEN);
+    memcpy(default_psk, CONFIG_ESPNOW_DEFAULT_PSK, psk_str_len);
+    ESP_ERROR_CHECK(nvs_storage_load_all(&s_cfg, default_psk));
+    ESP_LOGI(TAG, "Config: devid=%d epoch=%lu counter=%d freq=%d ch=%d gro=%d PSK=%.6s...",
+             s_cfg.devid, (unsigned long)s_cfg.epoch, s_cfg.counter,
+             s_cfg.freq, s_cfg.wifi_ch, s_cfg.gro, s_cfg.psk);
 
-    /* On first boot the NVS is empty, so the Kconfig default is written.
-     * After that the values live in NVS and can be updated at runtime. */
-    const uint8_t default_psk[PSK_LEN] = CONFIG_ESPNOW_DEFAULT_PSK;
-    ESP_ERROR_CHECK(nvs_storage_get_psk(s_psk, default_psk));
-    ESP_ERROR_CHECK(nvs_storage_get_epoch(&s_epoch));
-    ESP_LOGI(TAG, "Loaded from NVS — epoch=%lu, PSK[0..3]=%02x %02x %02x %02x",
-             (unsigned long)s_epoch, s_psk[0], s_psk[1], s_psk[2], s_psk[3]);
-
-    wifi_init();
+    wifi_init(s_cfg.wifi_ch);
     espnow_init();
+
+    /* Pre-compute the first frame so the ISR path never computes HMAC */
+    rebuild_frame_cache();
+
+    /* AT+TEST sends the cached frame; AT config changes rebuild the cache */
+    at_cmd_set_test_sender(test_send_cached);
+    at_cmd_set_cfg_changed_cb(rebuild_frame_cache);
+
+    /* Start AT command interface on UART console */
+    at_cmd_start(&s_cfg, &s_cfg_lock);
 }

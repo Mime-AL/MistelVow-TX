@@ -14,12 +14,13 @@ menu "Example Configuration"
 
     config ESPNOW_DEFAULT_PSK
         string "Default PSK (written to NVS on first boot)"
-        default "0123456789abcdef0123456789abcdef"
+        default "aB3xY9kL2mN8pQ5rT7wZ"
         help
             Default pre-shared key used for application-layer HMAC-SHA256.
-            Must be exactly 32 characters (32 bytes). On first boot this value
-            is written to NVS; afterwards the NVS copy is used and can be
-            updated at runtime. NOT used for ESP-NOW link-layer encryption.
+            Must be exactly 20 Base62 characters (0-9, A-Z, a-z).
+            On first boot this value is written to NVS; afterwards the NVS
+            copy is used and can be changed at runtime via AT+PSK.
+            NOT used for ESP-NOW link-layer encryption (broadcast is plaintext).
 
     config ESPNOW_CHANNEL
         int "Channel"
@@ -43,11 +44,13 @@ menu "Example Configuration"
             Delay between sending two ESPNOW data, unit: ms.
 
     config ESPNOW_SEND_LEN
-        int "Send len"
-        range 10 1470
-        default 11
+        int "Send len (max frame size)"
+        range 14 20
+        default 20
         help
-            Length of ESPNOW data to be sent, unit: byte.
+            Maximum ESPNOW frame size, unit: byte.
+            Protocol: short payload 4B + 10B hash = 14B; full payload 10B + 10B hash = 20B.
+            Kept for compatibility; the actual frame length is decided by GRO at runtime.
 
     config ESPNOW_ENABLE_LONG_RANGE
         bool "Enable Long Range"

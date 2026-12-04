@@ -11,30 +11,77 @@ extern "C" {
 
 /* NVS namespace and keys */
 #define NVS_NAMESPACE       "mistelvow"
-#define NVS_KEY_PSK         "psk"
-#define NVS_KEY_EPOCH       "epoch"
+#define NVS_KEY_PSK         "psk"       /* blob, PSK_LEN bytes (Base62 string) */
+#define NVS_KEY_EPOCH       "epoch"     /* u32 */
+#define NVS_KEY_COUNTER     "counter"   /* u8 */
+#define NVS_KEY_DEVID       "devid"     /* u8, 0-15 */
+#define NVS_KEY_FREQ        "freq"      /* u8, 24 or 5 */
+#define NVS_KEY_WIFI_CH     "wich"      /* u8, wifi channel number */
+#define NVS_KEY_GRO         "gro"       /* u8, 0/1 — whether to include power levels */
+#define NVS_KEY_CHCFG       "chcfg"     /* blob, 5 x ch_cfg_t */
 
-/* PSK length in bytes — used as HMAC-SHA256 key (256-bit) */
-#define PSK_LEN             32
+/* PSK length — 20 Base62 characters, used directly as HMAC-SHA256 key */
+#define PSK_LEN             20
 
-/* Open the NVS namespace (handle kept internally for later read/write) */
+#define NUM_CHANNELS        5           /* CH A-E */
+
+/* Per-channel configuration: on/off + power level */
+typedef struct {
+    uint8_t onoff;                      /* 0 or 1 */
+    uint8_t coarse;                     /* coarse power level, 0-15 (stored in low 8 bit of 10-bit field) */
+    uint8_t fine;                       /* fine power level, 0-2 (stored in high 2 bit of 10-bit field) */
+} ch_cfg_t;
+
+/* All device configuration kept in RAM at runtime.
+ * Loaded from NVS at boot, saved back to NVS only on shutdown. */
+typedef struct {
+    uint8_t  psk[PSK_LEN];              /* 20-byte Base62 PSK (HMAC key) */
+    uint32_t epoch;                     /* epoch counter */
+    uint8_t  counter;                   /* 8-bit broadcast counter */
+    uint8_t  devid;                     /* device ID, 0-15 */
+    uint8_t  freq;                      /* working frequency: 24 or 5 (GHz) */
+    uint8_t  wifi_ch;                   /* wifi channel number */
+    uint8_t  gro;                       /* 0/1: include power levels in broadcast payload */
+    ch_cfg_t ch[NUM_CHANNELS];          /* per-channel (A-E) on/off + power */
+} device_cfg_t;
+
+/* Load all config from NVS into cfg. On first boot (keys missing),
+ * defaults are written to NVS and cfg is filled with defaults.
+ * default_psk is used only for the PSK default. */
+esp_err_t nvs_storage_load_all(device_cfg_t *cfg, const uint8_t default_psk[PSK_LEN]);
+
+/* Save all config from cfg to NVS (call on shutdown).
+ * Each key is written and committed. */
+esp_err_t nvs_storage_save_all(const device_cfg_t *cfg);
+
+/* Open the NVS namespace (handle kept internally) */
 esp_err_t nvs_storage_init(void);
 
-/* Read PSK from NVS. If not present, write default_psk and return ESP_OK.
- * psk buffer must be at least PSK_LEN bytes. */
-esp_err_t nvs_storage_get_psk(uint8_t psk[PSK_LEN], const uint8_t default_psk[PSK_LEN]);
+/* --- Generic helpers --- */
+esp_err_t nvs_storage_get_u8(const char *key, uint8_t *val, uint8_t def);
+esp_err_t nvs_storage_set_u8(const char *key, uint8_t val);
+esp_err_t nvs_storage_get_u32(const char *key, uint32_t *val, uint32_t def);
+esp_err_t nvs_storage_set_u32(const char *key, uint32_t val);
+esp_err_t nvs_storage_get_blob(const char *key, void *buf, size_t *len, const void *def, size_t def_len);
+esp_err_t nvs_storage_set_blob(const char *key, const void *buf, size_t len);
 
-/* Write (update) PSK to NVS and commit */
+/* --- PSK --- */
+esp_err_t nvs_storage_get_psk(uint8_t psk[PSK_LEN], const uint8_t default_psk[PSK_LEN]);
 esp_err_t nvs_storage_set_psk(const uint8_t psk[PSK_LEN]);
 
-/* Read epoch from NVS. If not present, initialise to 0 and return ESP_OK. */
+/* --- Epoch --- */
 esp_err_t nvs_storage_get_epoch(uint32_t *epoch);
-
-/* Write epoch to NVS and commit */
 esp_err_t nvs_storage_set_epoch(uint32_t epoch);
-
-/* Convenience: increment epoch by 1, persist, and return the new value */
 esp_err_t nvs_storage_increment_epoch(uint32_t *new_epoch);
+
+/* --- Counter (8-bit, wraps at 255) --- */
+esp_err_t nvs_storage_get_counter(uint8_t *counter);
+esp_err_t nvs_storage_set_counter(uint8_t counter);
+esp_err_t nvs_storage_increment_counter(uint8_t *new_counter);
+
+/* --- Channel config array (5 x ch_cfg_t) --- */
+esp_err_t nvs_storage_get_chcfg(ch_cfg_t cfg[NUM_CHANNELS]);
+esp_err_t nvs_storage_set_chcfg(const ch_cfg_t cfg[NUM_CHANNELS]);
 
 #ifdef __cplusplus
 }

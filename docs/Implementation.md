@@ -1,0 +1,149 @@
+# MistelVow-TX 实现文档
+
+> ESP32-C5 ESP-NOW 广播发射端。本文档描述当前代码的架构、协议、存储和实时触发机制。
+> 协议细节见 `BroadcastProtocol.xlsx`，AT 指令见 `ATProtocol.md`。
+
+---
+
+## 1. 模块结构
+
+```
+main/
+├── espnow_example_main.c   主逻辑：NVS 加载 → WiFi → ESP-NOW 初始化 → ISR 广播任务 + AT 任务
+├── espnow_example.h        WiFi mode 宏 + espnow_trigger_broadcast() 对外接口
+├── nvs_storage.h/c         NVS 键值对定义 + load_all / save_all
+├── broadcast.h/c           广播帧打包（载荷 + HMAC-SHA256 hash）
+├── at_cmd.h/c              UART AT 指令解析器（全部指令族）
+├── Kconfig.projbuild       编译期默认配置（默认 PSK、信道等）
+└── CMakeLists.txt          依赖: nvs_flash esp_event esp_netif esp_wifi mbedtls
+```
+
+## 2. 运行时架构
+
+```
+app_main
+  ├─ nvs_flash_init()
+  ├─ psa_crypto_init()                     ← HMAC-SHA256 需要（ESP-IDF 6.x PSA API）
+  ├─ nvs_storage_init() + load_all()       ← 全部配置从 NVS 载入 RAM（device_cfg_t s_cfg）
+  ├─ wifi_init(s_cfg.wifi_ch)
+  ├─ espnow_init()                         ← 广播 peer（encrypt=false），建触发队列和最高优先级任务
+  ├─ rebuild_frame_cache()                 ← 预计算第一帧（含 HMAC）
+  ├─ at_cmd_set_test_sender / set_cfg_changed_cb
+  └─ at_cmd_start()                        ← UART AT 任务
+```
+
+### 全局配置（RAM，device_cfg_t）
+
+```c
+typedef struct {
+    uint8_t  psk[20];        // 20 字符 Base62，HMAC-SHA256 的 key
+    uint32_t epoch;          // 帧内 12 bit
+    uint8_t  counter;        // 帧内 8 bit，每次广播后自增
+    uint8_t  devid;          // 4 bit，0-15
+    uint8_t  freq;           // 24 或 5（GHz）
+    uint8_t  wifi_ch;        // WiFi 信道号
+    uint8_t  gro;            // 0/1：载荷是否带功率（4B 精简 / 10B 完整）
+    ch_cfg_t ch[5];          // A-E 通道：{onoff, coarse, fine}
+} device_cfg_t;
+```
+
+**持久化策略**：AT 指令只修改 RAM 中的 `s_cfg`，不写 NVS。关机时（时序待设计）调用 `nvs_storage_save_all(&s_cfg)` 一次性写入。启动时 `load_all` 读回，首次启动用 Kconfig 默认值写入。
+
+## 3. NVS 键值对（namespace `mistelvow`）
+
+| Key | 类型 | 内容 |
+|-----|------|------|
+| `psk` | blob 20B | Base62 PSK（HMAC key） |
+| `epoch` | u32 | epoch |
+| `counter` | u8 | 8bit 广播计数器 |
+| `devid` | u8 | 设备 ID 0-15 |
+| `freq` | u8 | 24 或 5 |
+| `wich` | u8 | WiFi 信道号 |
+| `gro` | u8 | 0/1 是否带功率载荷 |
+| `chcfg` | blob 15B | 5 × `{onoff, coarse, fine}` |
+
+## 4. 广播帧格式（见 BroadcastProtocol.xlsx）
+
+MSB 优先打包（`bcast_put_bits` 按 bit 偏移写入）：
+
+```
+完整载荷 10B (80 bit):                精简载荷 4B (32 bit, GRO=0):
+  bit  0- 3  Device ID (4)              相同字段，bit 30-31 补 0
+  bit  4-15  Epoch 低 12 bit (12)
+  bit 16-23  Counter (8)
+  bit 24-29  Channel state (6)
+              bit24 = GRO（是否带功率）
+              bit25-29 = CH A-E 开关
+  bit 30-79  5 × 功率 10bit [fine:2|coarse:8]   ← 仅 GRO=1
+
+hash: HMAC-SHA256(PSK, 实际载荷) 取前 10 字节，追加在载荷之后
+传输长度: GRO=0 → 14 字节（4+10）；GRO=1 → 20 字节（10+10）
+```
+
+- HMAC 用 PSA Crypto：`psa_mac_compute(PSA_ALG_HMAC(PSA_ALG_SHA_256))`（ESP-IDF 6.1.1 的 mbedTLS 3.6 无公开 `mbedtls/sha256.h`，只能走 PSA）
+- PSK 为 CSPRNG 生成的 20 字符 Base62，直接作为 HMAC key，无需 KDF 派生（高熵随机串 + 单一用途）
+- ESP-NOW 链路层不加密（广播不支持），`esp_now_set_pmk()` 不调用，鉴权完全靠应用层 HMAC
+
+## 5. ISR 触发的实时广播
+
+帧在参数确定期间**预计算并缓存**（`s_frame[20B]`），中断路径上零 HMAC 计算：
+
+```
+GPIO ISR ──► espnow_trigger_broadcast()        [IRAM_ATTR, ISR-safe]
+              │  xQueueSendFromISR + portYIELD_FROM_ISR
+              ▼
+最高优先级任务 (configMAX_PRIORITIES-1)
+  ├─ send_cached_frame()     热路径：临界区拷贝 20B 缓存 → esp_now_send，无 HMAC
+  └─ after_send()            counter++（临界区）→ rebuild_frame_cache()（任务上下文算 HMAC，为下次准备）
+```
+
+- 中断到 `esp_now_send` 的延迟 = 一次上下文切换 + 20B 拷贝，典型几十微秒
+- `esp_now_send` 和 HMAC 都不是 ISR-safe，所以 ISR 只投递事件
+- counter 在**发完之后**才自增并重建缓存，接收方看到的 counter 严格递增且与 HMAC 一致
+- 触发队列满（>6 连发）会丢事件，如需高频连发可加大队列或改为覆盖模式
+
+对外接口（在 GPIO ISR 中调用）：
+
+```c
+#include "espnow_example.h"
+void my_gpio_isr(void *arg) { espnow_trigger_broadcast(); }
+```
+
+### 锁设计（单核 C5，临界区 = 关中断）
+
+- `s_cfg_lock`（portMUX_TYPE）保护 `s_cfg`：临界区内只做字段写 / counter++ / 快照 memcpy
+- `s_frame_lock` 保护帧缓存：临界区内只做 20B 拷贝
+- UART 打印、HMAC、`esp_now_send` 全部在临界区外；两把锁不嵌套持有
+
+## 6. AT 指令（UART0 @ 115200，默认 console）
+
+串口配置（sdkconfig 默认，无需改动）：`CONFIG_ESP_CONSOLE_UART_NUM=0`，`BAUDRATE=115200`，默认 UART0 GPIO。
+
+| 指令 | 响应 | 说明 |
+|------|------|------|
+| `AT+PSK=<20 Base62>` / `AT+PSK?` / `AT+PSK=?` | `OK` / `+PSK: ...` / 格式 | 改 RAM，关机才写 NVS |
+| `AT+DEVID=<0-15>` / `?` / `=?` | 同上模式 | |
+| `AT+FREQ=<24\|5>` / `?` / `=?` | 同上 | |
+| `AT+CH=<n>` / `?` / `=?` | 同上 | 非 DFS 信道校验 |
+| `AT+EPOCHADD` | `+EPOCH: <新值>` | epoch++ |
+| `AT+CONT?` | `+CONT: <epoch>, <counter>` | |
+| `AT+TEST` | `+TEST: PASS` / `FAIL, ...` | **实际发送一帧广播**（走缓存路径） |
+| `AT+CHSTAT=<A-E>,<0\|1>` / `=?` / `AT+QCHSTAT=<A-E>` | 设置/格式/查询 | |
+| `AT+CHPWR=<A-E>,<0-15>,<0-2>` / `=?` / `AT+QCHPWR=<A-E>` | 同上 | |
+| `AT+GRO=<0\|1>` / `?` / `=?` | 控制 4B/10B 载荷 | |
+
+- 非法参数：`+CME ERROR: Parameter NG` + `ERROR`
+- `AT+TEST` 判定顺序：`epoch(12bit)==0xFFF && counter==0xFF` → `FAIL, counter runout`；A-E 全关 → `FAIL, channel off`；否则发一帧 → `PASS`
+- 每条 set 指令修改配置后触发 `rebuild_frame_cache()`（锁外、AT 任务上下文重算 HMAC）
+
+## 7. 编译注意事项
+
+- `idf.py reconfigure` 或 menuconfig 确认 `ESPNOW_DEFAULT_PSK` 为 20 字符 Base62（默认 `aB3xY9kL2mN8pQ5rT7wZ`）；sdkconfig 残留旧 32 字符值会被代码安全截断，但应更新
+- ESP-IDF 6.1.1 + mbedTLS 3.6：HMAC 只能用 PSA（`psa/crypto.h`），`app_main` 已调 `psa_crypto_init()`
+- ESP32-C5 单核 RISC-V，`portENTER_CRITICAL` 即关中断
+
+## 8. 待办（未实现）
+
+- **关机时序**：按键触发 → 关外设 → `nvs_storage_save_all(&s_cfg)` → 深休眠。目前 `save_all` 已就绪，未接入关机流程
+- 接收端（RX）HMAC 验签逻辑在 MistelVow-RX 项目
+- 触发队列满时的连发策略（丢弃 vs 覆盖）待定
