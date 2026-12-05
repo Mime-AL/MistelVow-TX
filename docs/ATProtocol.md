@@ -57,7 +57,13 @@
 - `AT+CHPWR=?`：查询格式 → `+CHPWR: CH=A-E, COARSE=0-15, FINE=0-2`
 - `AT+QCHPWR=<ch>`：专用查询 → `+QCHPWR: <ch>,<coarse>,<fine>`
 
-### 9. AT+GRO (设置是否频道传输功率)
+### 9. AT+BATT 族（电池电量）
+
+- `AT+BATT?`：查询电池电量百分比 → `+BATT: <1-100>`
+- `AT+BATT=?`：查询格式 → `+BATT: FORMAT=uint, RANGE=1-100`
+- 暂未接入 ADC，固定返回 `+BATT: 100`
+
+### 10. AT+GRO (设置是否频道传输功率)
 
 - `AT+GRO=<onoff>`：设置，是否频道传输功率`<onoff>` ON/OFF=0/1
 - `AT+GRO?`：查询当前值 → `+GRO: ON/OFF=0/1`
@@ -81,6 +87,8 @@ AT+RADIO?                               → +RADIO: 5,36
 AT+EPOCHADD                             → +EPOCH: 128
                                            OK
 AT+TEST                                 → +TEST: PASS
+                                           OK
+AT+BATT?                                → +BATT: 100
                                            OK
 AT+CHSTAT=A,1                           → OK
 AT+QCHSTAT=A                            → +QCHSTAT: A,1

@@ -127,6 +127,7 @@ void my_gpio_isr(void *arg) { espnow_trigger_broadcast(); }
 | `AT+EPOCHADD` | `+EPOCH: <新值>` | epoch++ |
 | `AT+CONT?` | `+CONT: <epoch>, <counter>` | |
 | `AT+TEST` | `+TEST: PASS` / `FAIL, ...` | **实际发送一帧广播**（走缓存路径） |
+| `AT+BATT?` / `AT+BATT=?` | `+BATT: 100` / 格式 | 电量百分比，暂未接 ADC，固定 100 |
 | `AT+CHSTAT=<A-E>,<0\|1>` / `=?` / `AT+QCHSTAT=<A-E>` | 设置/格式/查询 | |
 | `AT+CHPWR=<A-E>,<0-15>,<0-2>` / `=?` / `AT+QCHPWR=<A-E>` | 同上 | |
 | `AT+GRO=<0\|1>` / `?` / `=?` | 控制 4B/10B 载荷 | |

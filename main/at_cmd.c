@@ -155,6 +155,22 @@ static void cmd_radio(const char *arg, char op, bool fmt)
     }
 }
 
+/* AT+BATT? — query battery level as percentage 1-100.
+ * ADC reading not implemented yet; always returns 100.
+ * AT+BATT=? — format query. */
+static void cmd_batt(char op, bool fmt)
+{
+    if (op == '?' && !fmt) {
+        resp("+BATT: 100");
+        resp_ok();
+    } else if (fmt) {
+        resp("+BATT: FORMAT=uint, RANGE=1-100");
+        resp_ok();
+    } else {
+        resp_unknown();
+    }
+}
+
 static void cmd_epochadd(void)
 {
     portENTER_CRITICAL(s_lock);
@@ -374,6 +390,7 @@ static void process_at(char *line)
     if      (strcmp(name, "PSK") == 0)      cmd_psk(arg, op);
     else if (strcmp(name, "DEVID") == 0)    cmd_devid(arg, op, op == 'F');
     else if (strcmp(name, "RADIO") == 0)    cmd_radio(arg, op, op == 'F');
+    else if (strcmp(name, "BATT") == 0)     cmd_batt(op, op == 'F');
     else if (strcmp(name, "EPOCHADD") == 0 && op == 'N') cmd_epochadd();
     else if (strcmp(name, "CONT") == 0 && (op == '?' || op == 'N')) cmd_cont();
     else if (strcmp(name, "TEST") == 0 && op == 'N') cmd_test();
