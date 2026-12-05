@@ -42,8 +42,8 @@ typedef struct {
     uint8_t  devid;          // 4 bit，0-15
     uint8_t  freq;           // 24 或 5（GHz）
     uint8_t  wifi_ch;        // WiFi 信道号
-    uint8_t  gro;            // 0/1：载荷是否带功率（4B 精简 / 10B 完整）
-    ch_cfg_t ch[5];          // A-E 通道：{onoff, coarse, fine}
+    uint8_t  gro;            // 0/1：载荷是否带功率（4B 精简 / 9B 完整）
+    ch_cfg_t ch[5];          // A-E 通道：{onoff, coarse 0-9, fine 0-2}
 } device_cfg_t;
 ```
 
@@ -67,17 +67,23 @@ typedef struct {
 MSB 优先打包（`bcast_put_bits` 按 bit 偏移写入）：
 
 ```
-完整载荷 10B (80 bit):                精简载荷 4B (32 bit, GRO=0):
-  bit  0- 3  Device ID (4)              相同字段，bit 30-31 补 0
-  bit  4-15  Epoch 低 12 bit (12)
-  bit 16-23  Counter (8)
-  bit 24-29  Channel state (6)
+完整载荷 9B (72 bit, GRO=1):              精简载荷 4B (32 bit, GRO=0):
+  Byte1  bit  0- 3  Device ID (4)           相同字段
+         bit  4- 7  Epoch 高 4 bit
+  Byte2  bit  8-15  Epoch 低 8 bit（共 12 bit）
+  Byte3  bit 16-23  Counter (8)
+  Byte4  bit 24-29  Channel state (6)
               bit24 = GRO（是否带功率）
               bit25-29 = CH A-E 开关
-  bit 30-79  5 × 功率 10bit [fine:2|coarse:8]   ← 仅 GRO=1
+         bit 30-31  恒为 0（Byte4 后两个空位永远补 0）
+  Byte5  bit 32-39  CH A 功率 1B [fine:2|coarse:6]   ← 仅 GRO=1
+  Byte6  bit 40-47  CH B 功率 1B [fine:2|coarse:6]
+  Byte7  bit 48-55  CH C 功率 1B [fine:2|coarse:6]
+  Byte8  bit 56-63  CH D 功率 1B [fine:2|coarse:6]
+  Byte9  bit 64-71  CH E 功率 1B [fine:2|coarse:6]
 
 hash: HMAC-SHA256(PSK, 实际载荷) 取前 10 字节，追加在载荷之后
-传输长度: GRO=0 → 14 字节（4+10）；GRO=1 → 20 字节（10+10）
+传输长度: GRO=0 → 14 字节（4+10，HMAC 从 Byte5 开始）；GRO=1 → 19 字节（9+10，HMAC 从 Byte10 开始）
 ```
 
 - HMAC 用 PSA Crypto：`psa_mac_compute(PSA_ALG_HMAC(PSA_ALG_SHA_256))`（ESP-IDF 6.1.1 的 mbedTLS 3.6 无公开 `mbedtls/sha256.h`，只能走 PSA）
@@ -86,18 +92,18 @@ hash: HMAC-SHA256(PSK, 实际载荷) 取前 10 字节，追加在载荷之后
 
 ## 5. ISR 触发的实时广播
 
-帧在参数确定期间**预计算并缓存**（`s_frame[20B]`），中断路径上零 HMAC 计算：
+帧在参数确定期间**预计算并缓存**（`s_frame[19B]`），中断路径上零 HMAC 计算：
 
 ```
 GPIO ISR ──► espnow_trigger_broadcast()        [IRAM_ATTR, ISR-safe]
               │  xQueueSendFromISR + portYIELD_FROM_ISR
               ▼
 最高优先级任务 (configMAX_PRIORITIES-1)
-  ├─ send_cached_frame()     热路径：临界区拷贝 20B 缓存 → esp_now_send，无 HMAC
+  ├─ send_cached_frame()     热路径：临界区拷贝最长 19B 缓存 → esp_now_send，无 HMAC
   └─ after_send()            counter++（临界区）→ rebuild_frame_cache()（任务上下文算 HMAC，为下次准备）
 ```
 
-- 中断到 `esp_now_send` 的延迟 = 一次上下文切换 + 20B 拷贝，典型几十微秒
+- 中断到 `esp_now_send` 的延迟 = 一次上下文切换 + 最长 19B 拷贝，典型几十微秒
 - `esp_now_send` 和 HMAC 都不是 ISR-safe，所以 ISR 只投递事件
 - counter 在**发完之后**才自增并重建缓存，接收方看到的 counter 严格递增且与 HMAC 一致
 - 触发队列满（>6 连发）会丢事件，如需高频连发可加大队列或改为覆盖模式
@@ -112,7 +118,7 @@ void my_gpio_isr(void *arg) { espnow_trigger_broadcast(); }
 ### 锁设计（单核 C5，临界区 = 关中断）
 
 - `s_cfg_lock`（portMUX_TYPE）保护 `s_cfg`：临界区内只做字段写 / counter++ / 快照 memcpy
-- `s_frame_lock` 保护帧缓存：临界区内只做 20B 拷贝
+- `s_frame_lock` 保护帧缓存：临界区内只做最长 19B 拷贝
 - UART 打印、HMAC、`esp_now_send` 全部在临界区外；两把锁不嵌套持有
 
 ## 6. AT 指令（UART0 @ 115200，默认 console）
@@ -129,8 +135,8 @@ void my_gpio_isr(void *arg) { espnow_trigger_broadcast(); }
 | `AT+TEST` | `+TEST: PASS` / `FAIL, ...` | **实际发送一帧广播**（走缓存路径） |
 | `AT+BATT?` / `AT+BATT=?` | `+BATT: 100` / 格式 | 电量百分比，暂未接 ADC，固定 100 |
 | `AT+CHSTAT=<A-E>,<0\|1>` / `=?` / `AT+QCHSTAT=<A-E>` | 设置/格式/查询 | |
-| `AT+CHPWR=<A-E>,<0-15>,<0-2>` / `=?` / `AT+QCHPWR=<A-E>` | 同上 | |
-| `AT+GRO=<0\|1>` / `?` / `=?` | 控制 4B/10B 载荷 | |
+| `AT+CHPWR=<A-E>,<0-9>,<0-2>` / `=?` / `AT+QCHPWR=<A-E>` | 同上 | |
+| `AT+GRO=<0\|1>` / `?` / `=?` | 控制 4B/9B 载荷 | |
 
 - 非法参数：`+CME ERROR: Parameter NG` + `ERROR`
 - `AT+TEST` 判定顺序：`epoch(12bit)==0xFFF && counter==0xFF` → `FAIL, counter runout`；A-E 全关 → `FAIL, channel off`；否则发一帧 → `PASS`

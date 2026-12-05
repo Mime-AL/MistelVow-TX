@@ -41,14 +41,16 @@ void bcast_put_bits(uint8_t *buf, int bit_offset, uint32_t value, int num_bits)
     }
 }
 
-/* Build payload (4 or 10 bytes) + 10-byte HMAC hash into buf.
- * Layout (MSB-first, 80 bits full / 32 bits short):
- *   bit  0- 3 : Device ID      (4 bit)
- *   bit  4-15 : Epoch          (12 bit, low 12 bits of cfg->epoch)
- *   bit 16-23 : Counter        (8 bit)
- *   bit 24-29 : Channel state  (6 bit: bit24 = GRO, bit25-29 = CH A-E on/off)
- *   bit 30-31 : 0 (short payload padding)
- *   bit 30-79 : 5 x power level (10 bit each: [fine:2][coarse:8]) — only when GRO=1
+/* Build payload (4 or 9 bytes) + 10-byte HMAC hash into buf.
+ * Layout (MSB-first, 0-based bit offsets; Byte N covers bits 8*(N-1)..8*N-1):
+ *   Byte1 (bit  0- 7) : Device ID (bit 0-3, 4 bit) | Epoch high 4 (bit 4-7)
+ *   Byte2 (bit  8-15) : Epoch low 8 (epoch is 12 bit total, low 12 bits of cfg->epoch)
+ *   Byte3 (bit 16-23) : Counter (8 bit)
+ *   Byte4 (bit 24-31) : Channel state (bit 24-29, 6 bit: bit24 = GRO, bit25-29 = CH A-E on/off)
+ *                       bit 30-31 = 0 (always)
+ *   Byte5-9 (bit 32-71): CH A-E output level, one byte each: [fine:2][coarse:6] — only when GRO=1
+ * HMAC-SHA256 over the payload, truncated to 10 bytes, appended right after the payload
+ * (Byte10-19 in the full frame, Byte5-14 in the short frame).
  */
 int bcast_build_frame(const bcast_cfg_t *cfg, uint8_t *buf)
 {
@@ -77,11 +79,12 @@ int bcast_build_frame(const bcast_cfg_t *cfg, uint8_t *buf)
     }
     bcast_put_bits(buf, 24, chstate, 6);
 
-    /* Power levels: 5 x 10 bit starting at bit 30 (only in full payload) */
+    /* Power levels: one byte per channel at Byte5-9, [fine:2][coarse:6]
+     * (only in full payload; bit 30-31 of Byte4 stay 0) */
     if (cfg->gro) {
         for (int i = 0; i < NUM_CHANNELS; i++) {
-            uint16_t pwr = ((cfg->ch[i].fine & 0x3) << 8) | (cfg->ch[i].coarse & 0xFF);
-            bcast_put_bits(buf, 30 + i * 10, pwr, 10);
+            uint8_t pwr = (uint8_t)(((cfg->ch[i].fine & 0x3) << 6) | (cfg->ch[i].coarse & 0x3F));
+            bcast_put_bits(buf, 32 + i * 8, pwr, 8);
         }
     }
 

@@ -263,7 +263,7 @@ static void cmd_chstat(const char *arg, bool fmt, bool query)
 static void cmd_chpwr(const char *arg, bool fmt, bool query)
 {
     if (fmt) {
-        resp("+CHPWR: CH=A-E, COARSE=0-15, FINE=0-2");
+        resp("+CHPWR: CH=A-E, COARSE=0-9, FINE=0-2");
         resp_ok();
         return;
     }
@@ -285,7 +285,7 @@ static void cmd_chpwr(const char *arg, bool fmt, bool query)
     if (arg == NULL || sscanf(arg, "%7[^,],%d,%d", ch_s, &coarse, &fine) != 3) { resp_err(); return; }
     int idx = parse_ch_letter(ch_s[0]);
     if (idx < 0 || strlen(ch_s) != 1) { resp_err(); return; }
-    if (coarse < 0 || coarse > 15 || fine < 0 || fine > 2) { resp_err(); return; }
+    if (coarse < 0 || coarse > 9 || fine < 0 || fine > 2) { resp_err(); return; }
     portENTER_CRITICAL(s_lock);
     s_cfg->ch[idx].coarse = (uint8_t)coarse;
     s_cfg->ch[idx].fine   = (uint8_t)fine;

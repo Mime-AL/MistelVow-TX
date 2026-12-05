@@ -49,7 +49,7 @@ menu "Example Configuration"
         default 20
         help
             Maximum ESPNOW frame size, unit: byte.
-            Protocol: short payload 4B + 10B hash = 14B; full payload 10B + 10B hash = 20B.
+            Protocol: short payload 4B + 10B hash = 14B; full payload 9B + 10B hash = 19B.
             Kept for compatibility; the actual frame length is decided by GRO at runtime.
 
     config ESPNOW_ENABLE_LONG_RANGE

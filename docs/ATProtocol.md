@@ -54,7 +54,7 @@
 ### 8. AT+CHPWR 族（频道功率，查询需带频道号）
 
 - `AT+CHPWR=<ch>,<coarse>,<fine>`：设置，频道号 + 粗功率档 + 细功率档
-- `AT+CHPWR=?`：查询格式 → `+CHPWR: CH=A-E, COARSE=0-15, FINE=0-2`
+- `AT+CHPWR=?`：查询格式 → `+CHPWR: CH=A-E, COARSE=0-9, FINE=0-2`
 - `AT+QCHPWR=<ch>`：专用查询 → `+QCHPWR: <ch>,<coarse>,<fine>`
 
 ### 9. AT+BATT 族（电池电量）

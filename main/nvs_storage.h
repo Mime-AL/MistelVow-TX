@@ -28,8 +28,8 @@ extern "C" {
 /* Per-channel configuration: on/off + power level */
 typedef struct {
     uint8_t onoff;                      /* 0 or 1 */
-    uint8_t coarse;                     /* coarse power level, 0-15 (stored in low 8 bit of 10-bit field) */
-    uint8_t fine;                       /* fine power level, 0-2 (stored in high 2 bit of 10-bit field) */
+    uint8_t coarse;                     /* coarse power level, 0-9 (low 6 bit of the per-channel byte) */
+    uint8_t fine;                       /* fine power level, 0-2 (high 2 bit of the per-channel byte) */
 } ch_cfg_t;
 
 /* All device configuration kept in RAM at runtime.
