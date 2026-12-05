@@ -76,12 +76,21 @@ static int parse_int(const char *s)
     return atoi(s);
 }
 
-static bool is_valid_wifi_ch(int ch)
+/* Valid non-DFS 5 GHz channels (per ATProtocol.md table) */
+static const int s_ch5[] = {36, 40, 44, 48, 149, 153, 157, 161, 165};
+
+/* Check a (freq, channel) pair is a valid locked combination.
+ * freq=24 → channel 1-13 (2.4 GHz); freq=5 → non-DFS 5 GHz channels only.
+ * Changing one without the other is always NG. */
+static bool is_valid_freq_ch(int freq, int ch)
 {
-    if (ch >= 1 && ch <= 14) return true;
-    static const int ch5[] = {36, 40, 44, 48, 149, 153, 157, 161, 165};
-    for (size_t i = 0; i < sizeof(ch5) / sizeof(ch5[0]); i++) {
-        if (ch == ch5[i]) return true;
+    if (freq == 24) {
+        return ch >= 1 && ch <= 13;
+    }
+    if (freq == 5) {
+        for (size_t i = 0; i < sizeof(s_ch5) / sizeof(s_ch5[0]); i++) {
+            if (ch == s_ch5[i]) return true;
+        }
     }
     return false;
 }
@@ -114,48 +123,32 @@ static void cmd_devid(const char *arg, char op, bool fmt)
     }
 }
 
-static void cmd_freq(const char *arg, char op, bool fmt)
+/* AT+RADIO=<freq>,<ch> — freq and channel are locked together:
+ * both must be given and the combination must be valid, otherwise NG.
+ *   AT+RADIO?  → +RADIO: <freq>,<ch>
+ *   AT+RADIO=? → format description */
+static void cmd_radio(const char *arg, char op, bool fmt)
 {
     if (op == '=' && !fmt) {
-        int v = parse_int(arg);
-        if (v != 24 && v != 5) { resp_err(); return; }
+        char freq_s[8], ch_s[8];
+        if (arg == NULL || sscanf(arg, "%7[^,],%7s", freq_s, ch_s) != 2) { resp_err(); return; }
+        int freq = parse_int(freq_s);
+        int ch = parse_int(ch_s);
+        if (!is_valid_freq_ch(freq, ch)) { resp_err(); return; }
         portENTER_CRITICAL(s_lock);
-        s_cfg->freq = (uint8_t)v;
+        s_cfg->freq = (uint8_t)freq;
+        s_cfg->wifi_ch = (uint8_t)ch;
         portEXIT_CRITICAL(s_lock);
         notify_cfg_changed();
         resp_ok();
     } else if (op == '?' && !fmt) {
         portENTER_CRITICAL(s_lock);
-        int v = s_cfg->freq;
+        int f = s_cfg->freq, c = s_cfg->wifi_ch;
         portEXIT_CRITICAL(s_lock);
-        resp("+FREQ: %d", v);
+        resp("+RADIO: %d,%d", f, c);
         resp_ok();
     } else if (fmt) {
-        resp("+FREQ: FORMAT=CHAR, RANGE=24, 5");
-        resp_ok();
-    } else {
-        resp_unknown();
-    }
-}
-
-static void cmd_ch(const char *arg, char op, bool fmt)
-{
-    if (op == '=' && !fmt) {
-        int v = parse_int(arg);
-        if (!is_valid_wifi_ch(v)) { resp_err(); return; }
-        portENTER_CRITICAL(s_lock);
-        s_cfg->wifi_ch = (uint8_t)v;
-        portEXIT_CRITICAL(s_lock);
-        notify_cfg_changed();
-        resp_ok();
-    } else if (op == '?' && !fmt) {
-        portENTER_CRITICAL(s_lock);
-        int v = s_cfg->wifi_ch;
-        portEXIT_CRITICAL(s_lock);
-        resp("+CH: %d", v);
-        resp_ok();
-    } else if (fmt) {
-        resp("+CH: FORMAT=UINT8, RANGE=non-DFS wifi channels");
+        resp("+RADIO: FREQ=24|5, CH=24GHz:1-13, 5GHz:36,40,44,48,149,153,157,161,165");
         resp_ok();
     } else {
         resp_unknown();
@@ -380,8 +373,7 @@ static void process_at(char *line)
 
     if      (strcmp(name, "PSK") == 0)      cmd_psk(arg, op);
     else if (strcmp(name, "DEVID") == 0)    cmd_devid(arg, op, op == 'F');
-    else if (strcmp(name, "FREQ") == 0)     cmd_freq(arg, op, op == 'F');
-    else if (strcmp(name, "CH") == 0)       cmd_ch(arg, op, op == 'F');
+    else if (strcmp(name, "RADIO") == 0)    cmd_radio(arg, op, op == 'F');
     else if (strcmp(name, "EPOCHADD") == 0 && op == 'N') cmd_epochadd();
     else if (strcmp(name, "CONT") == 0 && (op == '?' || op == 'N')) cmd_cont();
     else if (strcmp(name, "TEST") == 0 && op == 'N') cmd_test();

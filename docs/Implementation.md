@@ -123,8 +123,7 @@ void my_gpio_isr(void *arg) { espnow_trigger_broadcast(); }
 |------|------|------|
 | `AT+PSK=<20 Base62>` / `AT+PSK?` / `AT+PSK=?` | `OK` / `+PSK: ...` / 格式 | 改 RAM，关机才写 NVS |
 | `AT+DEVID=<0-15>` / `?` / `=?` | 同上模式 | |
-| `AT+FREQ=<24\|5>` / `?` / `=?` | 同上 | |
-| `AT+CH=<n>` / `?` / `=?` | 同上 | 非 DFS 信道校验 |
+| `AT+RADIO=<freq>,<ch>` / `AT+RADIO?` / `AT+RADIO=?` | `OK` / `+RADIO: <freq>,<ch>` / 格式 | 频率与信道互锁：24→ch 1-13，5→36,40,44,48,149,153,157,161,165，组合非法 NG |
 | `AT+EPOCHADD` | `+EPOCH: <新值>` | epoch++ |
 | `AT+CONT?` | `+CONT: <epoch>, <counter>` | |
 | `AT+TEST` | `+TEST: PASS` / `FAIL, ...` | **实际发送一帧广播**（走缓存路径） |

@@ -26,44 +26,38 @@
 - `AT+DEVID?`：查询 → `+DEVID: <id>`
 - `AT+DEVID=?`：查询格式 → `+DEVID: FORMAT=uint, RANGE=0-15`
 
-### 3. AT+FREQ 族（工作频率）
+### 3. AT+RADIO 族（工作频率 + 信道，互锁）
 
-- `AT+FREQ=<freq>`：设置工作频率（单位 Hz）
-- `AT+FREQ?`：查询 → `+FREQ: <freq>`
-- `AT+FREQ=?`：查询格式 → `+FREQ: FORMAT=CHAR, RANGE=24, 5`
+- `AT+RADIO=<freq>,<ch>`：设置工作频率与 wifi 信道号。二者互锁，必须同时给出且组合合法，否则返回 `+CME ERROR: Parameter NG`
+- `AT+RADIO?`：查询当前值 → `+RADIO: <freq>,<ch>`
+- `AT+RADIO=?`：查询格式 → `+RADIO: FREQ=24|5, CH=24GHz:1-13, 5GHz:36,40,44,48,149,153,157,161,165`
 
-### 4. AT+CH 族（信道）
-
-- `AT+CH=<n>`：设置信道号
-- `AT+CH?`：查询 → `+CH: <n>`
-- `AT+CH=?`：查询格式 → `+CH: FORMAT=UINT8, RANGE=可用非DFS wifi信道`
-
-### 5. AT+EPOCHADD（执行 epoch 自加）
+### 4. AT+EPOCHADD（执行 epoch 自加）
 
 - `AT+EPOCHADD` → `+EPOCH: <新值>`
 
-### 6. AT+CONT (查询计数器状态)
+### 5. AT+CONT (查询计数器状态)
 
 - `AT+CH?`：查询 → `+CONT: <epoch>, <counter>`
 
-### 7. AT+TEST（执行测试）
+### 6. AT+TEST（执行测试）
 
 - `AT+TEST` → `+TEST: PASS` / `+TEST: FAIL, <原因>`
 - 失败原因：`counter runout`（计数器耗尽）, `channel off`（所有通道关闭）
 
-### 8. AT+CHSTAT 族（频道工作状态，查询需带频道号）
+### 7. AT+CHSTAT 族（频道工作状态，查询需带频道号）
 
 - `AT+CHSTAT=<ch>,<onoff>`：设置，`<ch>` 频道号，`<onoff>` 0/1
 - `AT+CHSTAT=?`：查询格式 → `+CHSTAT: CH=A-E, ON/OFF=0/1`
 - `AT+QCHSTAT=<ch>`：专用查询 → `+QCHSTAT: <ch>,<onoff>`
 
-### 9. AT+CHPWR 族（频道功率，查询需带频道号）
+### 8. AT+CHPWR 族（频道功率，查询需带频道号）
 
 - `AT+CHPWR=<ch>,<coarse>,<fine>`：设置，频道号 + 粗功率档 + 细功率档
 - `AT+CHPWR=?`：查询格式 → `+CHPWR: CH=A-E, COARSE=0-15, FINE=0-2`
 - `AT+QCHPWR=<ch>`：专用查询 → `+QCHPWR: <ch>,<coarse>,<fine>`
 
-### 10. AT+GRO (设置是否频道传输功率)
+### 9. AT+GRO (设置是否频道传输功率)
 
 - `AT+GRO=<onoff>`：设置，是否频道传输功率`<onoff>` ON/OFF=0/1
 - `AT+GRO?`：查询当前值 → `+GRO: ON/OFF=0/1`
@@ -81,11 +75,8 @@ AT+PSK=?                                → +PSK: FORMAT=Base62, LEN=20, CHARSET
 AT+DEVID=1                           → OK
 AT+DEVID?                               → +DEVID: 1
                                            OK
-AT+FREQ=5                       → OK
-AT+FREQ?                                → +FREQ: 5
-                                           OK
-AT+CH=3                                 → OK
-AT+CH?                                  → +CH: 3
+AT+RADIO=5,36                   → OK
+AT+RADIO?                               → +RADIO: 5,36
                                            OK
 AT+EPOCHADD                             → +EPOCH: 128
                                            OK
@@ -103,7 +94,7 @@ AT+QCHPWR=A                             → +QCHPWR: A,10,2
 
 - 三种指令语义固定：`AT+XXX=<值>` 设置，`AT+XXX?` 查询值，`AT+XXX=?` 查询数据格式。
 - 仅 CHSTAT、CHPWR 因查询必须带频道号，保留 `AT+QCHSTAT=<ch>` / `AT+QCHPWR=<ch>` 专用查询，`Q` 前缀专用于此类带参查询。
-- 频道、工作频率、信道是三个独立设置：物理频道号用于 CHSTAT/CHPWR，工作频率是wifi频率，信道是wifi信道号。
+- 频率与信道互锁：`AT+RADIO=<freq>,<ch>` 必须同时设置且组合合法（见下表），单独改一个必定 `Parameter NG`。物理频道 A-E 用于 CHSTAT/CHPWR，与 RADIO 的 wifi 信道是不同概念。
 - 参数校验：非法参数返回 `+CME ERROR: Parameter NG`（参数非法）。
 - 可用的频率与信道组合
 
