@@ -1,10 +1,25 @@
 #include "at_cmd.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "driver/uart.h"
+#include "esp_log.h"
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
 #include <stdlib.h>
 #include <ctype.h>
+
+static const char *TAG = "at_cmd";
+
+/* AT 指令走外置串口 UART1：IO3 = TX，IO4 = RX，115200 8N1，无流控。
+ * UART0 console 保留为调试终端（ESP_LOG 输出），UART1 的收发以字符串
+ * 形式镜像到调试终端，方便对照调试。 */
+#define AT_UART_NUM      UART_NUM_1
+#define AT_UART_TX_GPIO  3
+#define AT_UART_RX_GPIO  4
+#define AT_UART_BAUD      115200
+#define AT_UART_RX_BUF    1024
+#define AT_UART_TX_BUF    1024
 
 static device_cfg_t *s_cfg = NULL;
 static portMUX_TYPE *s_lock = NULL;
@@ -30,21 +45,28 @@ static void notify_cfg_changed(void)
 
 /* ---------- helpers ---------- */
 
-static void resp(const char *fmt, ...)
+/* ESP32 is the slave: no AT-style text replies. Every response is an HMI
+ * control command (xxx.val=.. / xxx.txt="..") sent to UART1, each terminated
+ * by 0xFF 0xFF 0xFF. The command text is mirrored to the debug terminal
+ * (UART0 console) so both directions of the link show up as strings. */
+static void hmi_cmd(const char *fmt, ...)
 {
-    char buf[160];
+    char buf[96];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    fputs(buf, stdout);
-    fputs("\r\n", stdout);
-    fflush(stdout);
+    ESP_LOGI(TAG, "UART1 TX: %s", buf);
+    uart_write_bytes(AT_UART_NUM, buf, strlen(buf));
+    uart_write_bytes(AT_UART_NUM, "\xFF\xFF\xFF", 3);
 }
 
-static void resp_ok(void)      { resp("OK"); }
-static void resp_err(void)     { resp("+CME ERROR: Parameter NG"); resp("ERROR"); }
-static void resp_unknown(void) { resp("ERROR"); }
+/* Warning control: Parameter NG = bad parameter, UNK command = unsupported
+ * command (incl. =? format query and bare "AT"), "" = success. */
+static void warn_ng(void)           { hmi_cmd("Warning.txt=\"Parameter NG\""); }
+static void warn_clear(void)        { hmi_cmd("Warning.txt=\"\""); }
+static void warn_unk(void)          { hmi_cmd("Warning.txt=\"UNK command\""); }
+static void warn_msg(const char *s) { hmi_cmd("Warning.txt=\"%s\"", s); }
 
 static bool is_base62_char(char c)
 {
@@ -99,87 +121,89 @@ static bool is_valid_freq_ch(int freq, int ch)
 /* Locking rule: cfg is only touched inside portENTER_CRITICAL/EXIT_CRITICAL.
  * UART output and frame sending happen OUTSIDE the critical section. */
 
-static void cmd_devid(const char *arg, char op, bool fmt)
+/* AT+DEVID=<0-15> / AT+DEVID?
+ * Query writes the 4 bits of the ID to c0..c3 (c0 = MSB bit3, c3 = LSB bit0),
+ * sent in the order shown in ATProtocol.md: c3, c2, c1, c0. */
+static void cmd_devid(const char *arg, char op)
 {
-    if (op == '=' && !fmt) {
+    if (op == '=') {
         int v = parse_int(arg);
-        if (v < 0 || v > 15) { resp_err(); return; }
+        if (v < 0 || v > 15) { warn_ng(); return; }
         portENTER_CRITICAL(s_lock);
         s_cfg->devid = (uint8_t)v;
         portEXIT_CRITICAL(s_lock);
         notify_cfg_changed();
-        resp_ok();
-    } else if (op == '?' && !fmt) {
+        warn_clear();
+    } else if (op == '?') {
         portENTER_CRITICAL(s_lock);
         int v = s_cfg->devid;
         portEXIT_CRITICAL(s_lock);
-        resp("+DEVID: %d", v);
-        resp_ok();
-    } else if (fmt) {
-        resp("+DEVID: FORMAT=uint, RANGE=0-15");
-        resp_ok();
+        hmi_cmd("c3.val=%d", v & 1);
+        hmi_cmd("c2.val=%d", (v >> 1) & 1);
+        hmi_cmd("c1.val=%d", (v >> 2) & 1);
+        hmi_cmd("c0.val=%d", (v >> 3) & 1);
     } else {
-        resp_unknown();
+        warn_unk();
     }
 }
 
-/* AT+RADIO=<freq>,<ch> — freq and channel are locked together:
- * both must be given and the combination must be valid, otherwise NG.
- *   AT+RADIO?  → +RADIO: <freq>,<ch>
- *   AT+RADIO=? → format description */
-static void cmd_radio(const char *arg, char op, bool fmt)
+/* AT+RADIO=<freq>,<ch> — set takes a numeric freq: 24 (2.4 GHz) or 5 (5 GHz);
+ * freq and channel are locked together: both must be given and the
+ * combination must be valid, otherwise NG.
+ *   AT+RADIO?  → Freq.txt="2.4G"|"5G" (string), Band.txt="<ch>" */
+static void cmd_radio(const char *arg, char op)
 {
-    if (op == '=' && !fmt) {
+    if (op == '=') {
         char freq_s[8], ch_s[8];
-        if (arg == NULL || sscanf(arg, "%7[^,],%7s", freq_s, ch_s) != 2) { resp_err(); return; }
+        if (arg == NULL || sscanf(arg, "%7[^,],%7s", freq_s, ch_s) != 2) { warn_ng(); return; }
         int freq = parse_int(freq_s);
         int ch = parse_int(ch_s);
-        if (!is_valid_freq_ch(freq, ch)) { resp_err(); return; }
+        if (!is_valid_freq_ch(freq, ch)) { warn_ng(); return; }
         portENTER_CRITICAL(s_lock);
         s_cfg->freq = (uint8_t)freq;
         s_cfg->wifi_ch = (uint8_t)ch;
         portEXIT_CRITICAL(s_lock);
         notify_cfg_changed();
-        resp_ok();
-    } else if (op == '?' && !fmt) {
+        warn_clear();
+    } else if (op == '?') {
         portENTER_CRITICAL(s_lock);
         int f = s_cfg->freq, c = s_cfg->wifi_ch;
         portEXIT_CRITICAL(s_lock);
-        resp("+RADIO: %d,%d", f, c);
-        resp_ok();
-    } else if (fmt) {
-        resp("+RADIO: FREQ=24|5, CH=24GHz:1-13, 5GHz:36,40,44,48,149,153,157,161,165");
-        resp_ok();
+        hmi_cmd("Freq.txt=\"%s\"", f == 5 ? "5G" : "2.4G");
+        hmi_cmd("Band.txt=\"%d\"", c);
     } else {
-        resp_unknown();
+        warn_unk();
     }
 }
 
-/* AT+BATT? — query battery level as percentage 1-100.
- * ADC reading not implemented yet; always returns 100.
- * AT+BATT=? — format query. */
-static void cmd_batt(char op, bool fmt)
+/* AT+BATT? — battery percentage with '%' into BATT.txt.
+ * ADC not connected yet; always 100. */
+static void cmd_batt(char op)
 {
-    if (op == '?' && !fmt) {
-        resp("+BATT: 100");
-        resp_ok();
-    } else if (fmt) {
-        resp("+BATT: FORMAT=uint, RANGE=1-100");
-        resp_ok();
+    if (op == '?') {
+        hmi_cmd("BATT.txt=\"100%%\"");
     } else {
-        resp_unknown();
+        warn_unk();
     }
 }
 
+/* AT+EPOCHADD — on success also refreshes the Epc control with the new
+ * epoch. Fails with "counter runout" when the epoch counter (low 12 bits,
+ * as carried in the frame) is all ones. */
 static void cmd_epochadd(void)
 {
     portENTER_CRITICAL(s_lock);
+    if ((s_cfg->epoch & 0xFFF) == 0xFFF) {
+        portEXIT_CRITICAL(s_lock);
+        warn_msg("counter runout");
+        return;
+    }
     s_cfg->epoch++;
     uint32_t v = s_cfg->epoch;
     portEXIT_CRITICAL(s_lock);
     notify_cfg_changed();
-    resp("+EPOCH: %lu", (unsigned long)v);
-    resp_ok();
+    hmi_cmd("Epc.val=%lu", (unsigned long)v);
+    warn_clear();
 }
 
 static void cmd_cont(void)
@@ -188,8 +212,8 @@ static void cmd_cont(void)
     uint32_t ep = s_cfg->epoch;
     uint8_t cnt = s_cfg->counter;
     portEXIT_CRITICAL(s_lock);
-    resp("+CONT: %lu, %d", (unsigned long)ep, cnt);
-    resp_ok();
+    hmi_cmd("Epc.val=%lu", (unsigned long)ep);
+    hmi_cmd("cont.val=%d", cnt);
 }
 
 static void cmd_test(void)
@@ -206,13 +230,11 @@ static void cmd_test(void)
     portEXIT_CRITICAL(s_lock);
 
     if (runout) {
-        resp("+TEST: FAIL, counter runout");
-        resp_ok();
+        warn_msg("counter runout");
         return;
     }
     if (chan_off) {
-        resp("+TEST: FAIL, channel off");
-        resp_ok();
+        warn_msg("channel off");
         return;
     }
 
@@ -220,126 +242,120 @@ static void cmd_test(void)
      * The callback also increments counter and rebuilds the cache. */
     int sent = s_test_send ? s_test_send() : -1;
     if (sent > 0) {
-        resp("+TEST: PASS");
+        warn_clear();
     } else {
-        resp("+TEST: FAIL, send error");
+        warn_msg("send error");
     }
-    resp_ok();
 }
 
-static void cmd_chstat(const char *arg, bool fmt, bool query)
+/* AT+CHSTAT=<ch>,<onoff> / AT+QCHSTAT=<ch>
+ * Query writes ?M.val (M = channel letter); the HMI variable is the
+ * complement of the AT value: onoff=1 → ?M.val=0, onoff=0 → ?M.val=1. */
+static void cmd_chstat(const char *arg, bool query)
 {
-    if (fmt) {
-        resp("+CHSTAT: CH=A-E, ON/OFF=0/1");
-        resp_ok();
-        return;
-    }
     if (query) {
         /* AT+QCHSTAT=<ch> */
-        if (arg == NULL || strlen(arg) != 1) { resp_err(); return; }
+        if (arg == NULL || strlen(arg) != 1) { warn_ng(); return; }
         int idx = parse_ch_letter(arg[0]);
-        if (idx < 0) { resp_err(); return; }
+        if (idx < 0) { warn_ng(); return; }
         portENTER_CRITICAL(s_lock);
         int onoff = s_cfg->ch[idx].onoff;
         portEXIT_CRITICAL(s_lock);
-        resp("+QCHSTAT: %c,%d", 'A' + idx, onoff);
-        resp_ok();
+        hmi_cmd("%cM.val=%d", 'A' + idx, onoff ? 0 : 1);
         return;
     }
     /* AT+CHSTAT=<ch>,<onoff> */
     char ch_s[8], onoff_s[8];
-    if (arg == NULL || sscanf(arg, "%7[^,],%7s", ch_s, onoff_s) != 2) { resp_err(); return; }
+    if (arg == NULL || sscanf(arg, "%7[^,],%7s", ch_s, onoff_s) != 2) { warn_ng(); return; }
     int idx = parse_ch_letter(ch_s[0]);
-    if (idx < 0 || strlen(ch_s) != 1) { resp_err(); return; }
+    if (idx < 0 || strlen(ch_s) != 1) { warn_ng(); return; }
     int onoff = parse_int(onoff_s);
-    if (onoff != 0 && onoff != 1) { resp_err(); return; }
+    if (onoff != 0 && onoff != 1) { warn_ng(); return; }
     portENTER_CRITICAL(s_lock);
     s_cfg->ch[idx].onoff = (uint8_t)onoff;
     portEXIT_CRITICAL(s_lock);
     notify_cfg_changed();
-    resp_ok();
+    warn_clear();
 }
 
-static void cmd_chpwr(const char *arg, bool fmt, bool query)
+/* AT+CHPWR=<ch>,<coarse>,<fine> / AT+QCHPWR=<ch>
+ * Query writes ?R.val = coarse and ?F.val = fine (stored values, as-is). */
+static void cmd_chpwr(const char *arg, bool query)
 {
-    if (fmt) {
-        resp("+CHPWR: CH=A-E, COARSE=0-9, FINE=0-2");
-        resp_ok();
-        return;
-    }
     if (query) {
         /* AT+QCHPWR=<ch> */
-        if (arg == NULL || strlen(arg) != 1) { resp_err(); return; }
+        if (arg == NULL || strlen(arg) != 1) { warn_ng(); return; }
         int idx = parse_ch_letter(arg[0]);
-        if (idx < 0) { resp_err(); return; }
+        if (idx < 0) { warn_ng(); return; }
         portENTER_CRITICAL(s_lock);
         int c = s_cfg->ch[idx].coarse, f = s_cfg->ch[idx].fine;
         portEXIT_CRITICAL(s_lock);
-        resp("+QCHPWR: %c,%d,%d", 'A' + idx, c, f);
-        resp_ok();
+        hmi_cmd("%cR.val=%d", 'A' + idx, c);
+        hmi_cmd("%cF.val=%d", 'A' + idx, f);
         return;
     }
     /* AT+CHPWR=<ch>,<coarse>,<fine> */
     char ch_s[8];
     int coarse, fine;
-    if (arg == NULL || sscanf(arg, "%7[^,],%d,%d", ch_s, &coarse, &fine) != 3) { resp_err(); return; }
+    if (arg == NULL || sscanf(arg, "%7[^,],%d,%d", ch_s, &coarse, &fine) != 3) { warn_ng(); return; }
     int idx = parse_ch_letter(ch_s[0]);
-    if (idx < 0 || strlen(ch_s) != 1) { resp_err(); return; }
-    if (coarse < 0 || coarse > 9 || fine < 0 || fine > 2) { resp_err(); return; }
+    if (idx < 0 || strlen(ch_s) != 1) { warn_ng(); return; }
+    if (coarse < 0 || coarse > 9 || fine < 0 || fine > 2) { warn_ng(); return; }
     portENTER_CRITICAL(s_lock);
     s_cfg->ch[idx].coarse = (uint8_t)coarse;
     s_cfg->ch[idx].fine   = (uint8_t)fine;
     portEXIT_CRITICAL(s_lock);
     notify_cfg_changed();
-    resp_ok();
+    warn_clear();
 }
 
-static void cmd_gro(const char *arg, char op, bool fmt)
+/* AT+GRO=<0|1> / AT+GRO?
+ * Query writes GRO.val; the HMI variable is the complement of the AT value:
+ * gro=1 → GRO.val=0, gro=0 → GRO.val=1. */
+static void cmd_gro(const char *arg, char op)
 {
-    if (op == '=' && !fmt) {
+    if (op == '=') {
         int v = parse_int(arg);
-        if (v != 0 && v != 1) { resp_err(); return; }
+        if (v != 0 && v != 1) { warn_ng(); return; }
         portENTER_CRITICAL(s_lock);
         s_cfg->gro = (uint8_t)v;
         portEXIT_CRITICAL(s_lock);
         notify_cfg_changed();
-        resp_ok();
-    } else if (op == '?' && !fmt) {
+        warn_clear();
+    } else if (op == '?') {
         portENTER_CRITICAL(s_lock);
         int v = s_cfg->gro;
         portEXIT_CRITICAL(s_lock);
-        resp("+GRO: %d", v);
-        resp_ok();
-    } else if (fmt) {
-        resp("+GRO: bool");
-        resp_ok();
+        hmi_cmd("GRO.val=%d", v ? 0 : 1);
     } else {
-        resp_unknown();
+        warn_unk();
     }
 }
 
+/* AT+PSK=<20 Base62 chars> / AT+PSK?
+ * Query splits the 20 chars left-to-right into 4 groups of 5 and writes
+ * PSK_1.txt .. PSK_4.txt. */
 static void cmd_psk(const char *arg, char op)
 {
     if (op == '=') {
-        if (arg == NULL || !is_valid_base62(arg, PSK_LEN)) { resp_err(); return; }
+        if (arg == NULL || !is_valid_base62(arg, PSK_LEN)) { warn_ng(); return; }
         portENTER_CRITICAL(s_lock);
         memcpy(s_cfg->psk, arg, PSK_LEN);
         portEXIT_CRITICAL(s_lock);
         notify_cfg_changed();
-        resp_ok();
+        warn_clear();
     } else if (op == '?') {
         char s[PSK_LEN + 1];
         portENTER_CRITICAL(s_lock);
         memcpy(s, s_cfg->psk, PSK_LEN);
         portEXIT_CRITICAL(s_lock);
         s[PSK_LEN] = '\0';
-        resp("+PSK: %s", s);
-        resp_ok();
-    } else if (op == 'F') {
-        resp("+PSK: FORMAT=Base62, LEN=20, CHARSET=0-9A-Za-z");
-        resp_ok();
+        hmi_cmd("PSK_1.txt=\"%.*s\"", 5, s);
+        hmi_cmd("PSK_2.txt=\"%.*s\"", 5, s + 5);
+        hmi_cmd("PSK_3.txt=\"%.*s\"", 5, s + 10);
+        hmi_cmd("PSK_4.txt=\"%.*s\"", 5, s + 15);
     } else {
-        resp_unknown();
+        warn_unk();
     }
 }
 
@@ -347,11 +363,9 @@ static void cmd_psk(const char *arg, char op)
 
 static void process_at(char *line)
 {
-    fputs("\r\n", stdout);
-
+    /* Anything that is not AT+... (incl. bare "AT") is unsupported */
     if (strncmp(line, "AT+", 3) != 0) {
-        if (strcmp(line, "AT") == 0) { resp_ok(); return; }
-        resp_unknown();
+        warn_unk();
         return;
     }
 
@@ -387,19 +401,20 @@ static void process_at(char *line)
         memmove(name, name + 1, strlen(name + 1) + 1);
     }
 
+    /* Format query (AT+XXX=?) is no longer supported */
+    if (op == 'F') { warn_unk(); return; }
+
     if      (strcmp(name, "PSK") == 0)      cmd_psk(arg, op);
-    else if (strcmp(name, "DEVID") == 0)    cmd_devid(arg, op, op == 'F');
-    else if (strcmp(name, "RADIO") == 0)    cmd_radio(arg, op, op == 'F');
-    else if (strcmp(name, "BATT") == 0)     cmd_batt(op, op == 'F');
+    else if (strcmp(name, "DEVID") == 0)    cmd_devid(arg, op);
+    else if (strcmp(name, "RADIO") == 0)    cmd_radio(arg, op);
+    else if (strcmp(name, "BATT") == 0)     cmd_batt(op);
     else if (strcmp(name, "EPOCHADD") == 0 && op == 'N') cmd_epochadd();
     else if (strcmp(name, "CONT") == 0 && (op == '?' || op == 'N')) cmd_cont();
     else if (strcmp(name, "TEST") == 0 && op == 'N') cmd_test();
-    else if (strcmp(name, "CHSTAT") == 0)   cmd_chstat(arg, op == 'F', is_q);
-    else if (strcmp(name, "CHPWR") == 0)    cmd_chpwr(arg, op == 'F', is_q);
-    else if (strcmp(name, "GRO") == 0)      cmd_gro(arg, op, op == 'F');
-    else resp_unknown();
-
-    fflush(stdout);
+    else if (strcmp(name, "CHSTAT") == 0)   cmd_chstat(arg, is_q);
+    else if (strcmp(name, "CHPWR") == 0)    cmd_chpwr(arg, is_q);
+    else if (strcmp(name, "GRO") == 0)      cmd_gro(arg, op);
+    else warn_unk();
 }
 
 /* ---------- AT task ---------- */
@@ -408,34 +423,54 @@ static void at_task(void *pvParameter)
 {
     char line[128];
     int idx = 0;
+    uint8_t c;
 
-    resp("AT command interface ready");
+    /* Banner goes to the debug terminal only — bytes sent to the HMI must
+     * be valid 0xFF-terminated control commands. */
+    ESP_LOGI(TAG, "AT command interface ready on UART1 (IO3 TX / IO4 RX, 115200 8N1)");
 
     while (1) {
-        int c = getchar();
-        if (c == EOF) {
-            vTaskDelay(10 / portTICK_PERIOD_MS);
+        int n = uart_read_bytes(AT_UART_NUM, &c, 1, 20 / portTICK_PERIOD_MS);
+        if (n <= 0) {
             continue;
         }
         if (c == '\r' || c == '\n') {
             if (idx > 0) {
                 line[idx] = '\0';
+                ESP_LOGI(TAG, "UART1 RX: %s", line);
                 process_at(line);
                 idx = 0;
             }
         } else if (c == 0x7F || c == 0x08) {
             if (idx > 0) idx--;
         } else if (c >= 0x20 && c < 0x7F && idx < (int)sizeof(line) - 1) {
-            line[idx++] = (char)c;
-            putchar(c);
-            fflush(stdout);
+            line[idx++] = (char)c;   /* no local echo: the peer is the HMI */
         }
+        /* everything else (incl. 0xFF) is ignored */
     }
+}
+
+/* Initialize the external AT port: UART1, IO3=TX, IO4=RX, 115200 8N1 */
+static void uart1_init(void)
+{
+    uart_config_t uart_config = {
+        .baud_rate  = AT_UART_BAUD,
+        .data_bits  = UART_DATA_8_BITS,
+        .parity     = UART_PARITY_DISABLE,
+        .stop_bits  = UART_STOP_BITS_1,
+        .flow_ctrl  = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+    ESP_ERROR_CHECK(uart_driver_install(AT_UART_NUM, AT_UART_RX_BUF, AT_UART_TX_BUF, 0, NULL, 0));
+    ESP_ERROR_CHECK(uart_param_config(AT_UART_NUM, &uart_config));
+    ESP_ERROR_CHECK(uart_set_pin(AT_UART_NUM, AT_UART_TX_GPIO, AT_UART_RX_GPIO,
+                                 UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
 }
 
 void at_cmd_start(device_cfg_t *cfg, portMUX_TYPE *lock)
 {
     s_cfg = cfg;
     s_lock = lock;
+    uart1_init();
     xTaskCreate(at_task, "at_task", 4096, NULL, 3, NULL);
 }

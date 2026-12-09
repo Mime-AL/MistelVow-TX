@@ -83,8 +83,12 @@ esp_err_t nvs_storage_set_blob(const char *key, const void *buf, size_t len)
 
 esp_err_t nvs_storage_get_psk(uint8_t psk[PSK_LEN], const uint8_t default_psk[PSK_LEN])
 {
-    size_t len = PSK_LEN;
-    esp_err_t ret = nvs_get_blob(s_handle, NVS_KEY_PSK, psk, &len);
+    /* Query the stored blob size first (out_value=NULL): reading with a
+     * buffer smaller than the stored blob returns ESP_ERR_NVS_INVALID_LENGTH.
+     * That happens when an older firmware wrote the PSK with a different
+     * PSK_LEN — such stale entries are discarded and the default restored. */
+    size_t len = 0;
+    esp_err_t ret = nvs_get_blob(s_handle, NVS_KEY_PSK, NULL, &len);
     if (ret == ESP_ERR_NVS_NOT_FOUND) {
         ESP_LOGW(TAG, "PSK not found in NVS, writing default");
         memcpy(psk, default_psk, PSK_LEN);
@@ -95,10 +99,12 @@ esp_err_t nvs_storage_get_psk(uint8_t psk[PSK_LEN], const uint8_t default_psk[PS
         return ret;
     }
     if (len != PSK_LEN) {
-        ESP_LOGE(TAG, "PSK size mismatch: expected %d, got %d", PSK_LEN, (int)len);
-        return ESP_ERR_INVALID_SIZE;
+        ESP_LOGW(TAG, "PSK size mismatch: expected %d, got %d — restoring default",
+                 PSK_LEN, (int)len);
+        memcpy(psk, default_psk, PSK_LEN);
+        return nvs_storage_set_psk(psk);
     }
-    return ESP_OK;
+    return nvs_get_blob(s_handle, NVS_KEY_PSK, psk, &len);
 }
 
 esp_err_t nvs_storage_set_psk(const uint8_t psk[PSK_LEN])

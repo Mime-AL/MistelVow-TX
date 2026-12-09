@@ -249,6 +249,7 @@ void app_main(void)
     at_cmd_set_test_sender(test_send_cached);
     at_cmd_set_cfg_changed_cb(rebuild_frame_cache);
 
-    /* Start AT command interface on UART console */
+    /* Start AT command interface on external UART1 (IO3 TX / IO4 RX, 115200 8N1);
+     * UART0 console remains the debug terminal */
     at_cmd_start(&s_cfg, &s_cfg_lock);
 }

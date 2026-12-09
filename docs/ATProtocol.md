@@ -6,104 +6,171 @@
 |---|---|---|
 | 设置 | `AT+XXX=<参数>` | 写入配置 |
 | 查询值 | `AT+XXX?` | 返回当前参数实际值 |
-| 查询格式 | `AT+XXX=?` | 返回该参数支持的数据格式/范围 |
 | 专用查询 | `AT+QXXX=<参数>` | 仅用于查询必须带参数的指令（CHSTAT / CHPWR 的频道号） |
 | 执行 | `AT+YYY` | 触发动作，无参数 |
 
-统一约定：成功返回 `OK`，失败返回 `ERROR` 或 `+CME ERROR: <错误码>`；查询成功返回 `+XXX: <内容>` 后跟 `OK`。`?` 后不允许再跟参数（`?=<参数>` 非法），带参数的查询一律走专用查询指令。
+不返回AT响应，直接操作控件，操作指令以`0xFF 0xFF 0xFF`结尾
+
+不提供共格式查询
 
 ## 二、指令族设计
 
 ### 1. AT+PSK 族（PSK，20 字符 Base62）
 
 - `AT+PSK=<psk>`：设置，必须为 20 个 Base62 字符（`0-9`、`A-Z`、`a-z`）
-- `AT+PSK?`：查询当前值 → `+PSK: <20字符Base62>`
-- `AT+PSK=?`：查询格式 → `+PSK: FORMAT=Base62, LEN=20, CHARSET=0-9A-Za-z`
+- `AT+PSK?`：查询当前值 → 从左到右切为4个5字符的字符串，分别写入PSK_1到PSK_4,指令`PSK_?.txt="?????"`
+- 交互样例
+```
+//写操作
+AT+PSK=AAAAABBBBBCCCCCDDDDD
+Warning.txt=""
+AT+PSK=AAAAABBBBBCCCCCDDDDD11 //PSK超长
+Warning.txt="Parameter NG"
+//读操作
+AT+PSK?
+PSK_1.txt="AAAAA"
+PSK_2.txt="BBBBB"
+PSK_3.txt="CCCCC"
+PSK_4.txt="DDDDD"  //PSK=AAAAABBBBBCCCCCDDDDD
+```
 
 ### 2. AT+DEVID 族（设备 ID）
 
 - `AT+DEVID=<id>`：设置设备 ID
-- `AT+DEVID?`：查询 → `+DEVID: <id>`
-- `AT+DEVID=?`：查询格式 → `+DEVID: FORMAT=uint, RANGE=0-15`
+- `AT+DEVID?`：查询 → 按将4位分别写入c0.val,c1.val,c2.val和c3.val，c0为最高位（4），c1为最低为（1）
+- 交互样例
+```
+//写操作
+AT+DEVID=5
+Warning.txt=""
+AT+DEVID=18 //ID超范围
+Warning.txt="Parameter NG"
+//读操作
+AT+DEVID?
+c3.val=1
+c2.val=0
+c1.val=1
+c0.val=0  //ID=5
+```
 
 ### 3. AT+RADIO 族（工作频率 + 信道，互锁）
 
-- `AT+RADIO=<freq>,<ch>`：设置工作频率与 wifi 信道号。二者互锁，必须同时给出且组合合法，否则返回 `+CME ERROR: Parameter NG`
-- `AT+RADIO?`：查询当前值 → `+RADIO: <freq>,<ch>`
-- `AT+RADIO=?`：查询格式 → `+RADIO: FREQ=24|5, CH=24GHz:1-13, 5GHz:36,40,44,48,149,153,157,161,165`
+- `AT+RADIO=<freq>,<ch>`：设置工作频率与 wifi 信道号。二者互锁，必须同时给出且组合合法，频率写为数字 24（2.4GHz）或 5（5GHz）。
+- `AT+RADIO?`：查询当前值 → 文本分别写入Freq.txt和Band.txt（Freq.txt 返回 `"2.4G"` 或 `"5G"` 字符串，Band.txt 为信道号）
+- 交互样例
+```
+//写操作
+AT+RADIO=24,1
+Warning.txt=""
+AT+RADIO=24,36  //信道不符
+Warning.txt="Parameter NG"
+//读操作
+AT+RADIO?
+Freq.txt="5G"
+Band.txt="36"  //5GHz C36
+```
 
 ### 4. AT+EPOCHADD（执行 epoch 自加）
 
-- `AT+EPOCHADD` → `+EPOCH: <新值>`
+- `AT+EPOCHADD` → 正常支持清空warning，并把新的 epoch 值写入 `Epc.val`；异常写Warning
+- 失败原因：`counter runout`（计数器耗尽）
+- 交互样例
+```
+AT+EPOCHADD
+Epc.val=2
+Warning.txt=""
+AT+EPOCHADD
+Warning.txt="counter runout"  //当Epoch计数器全部为1时
+```
 
 ### 5. AT+CONT (查询计数器状态)
 
-- `AT+CH?`：查询 → `+CONT: <epoch>, <counter>`
+- `AT+CONT?`：查询，Counter和Epoch分别写入Epc.val和cont.val
+- 交互样例
+```
+AT+CONT?
+Epc.val=1
+cont.val=128  //第1历元的128次广播
+```
 
 ### 6. AT+TEST（执行测试）
 
-- `AT+TEST` → `+TEST: PASS` / `+TEST: FAIL, <原因>`
+- `AT+TEST` → 正常支持清空warning，异常写Warning
 - 失败原因：`counter runout`（计数器耗尽）, `channel off`（所有通道关闭）
+- 交互样例
+```
+AT+TEST
+Warning.txt=""
+AT+TEST
+Warning.txt="channel off"  //所有通道关闭时
+```
 
 ### 7. AT+CHSTAT 族（频道工作状态，查询需带频道号）
 
-- `AT+CHSTAT=<ch>,<onoff>`：设置，`<ch>` 频道号，`<onoff>` 0/1
-- `AT+CHSTAT=?`：查询格式 → `+CHSTAT: CH=A-E, ON/OFF=0/1`
-- `AT+QCHSTAT=<ch>`：专用查询 → `+QCHSTAT: <ch>,<onoff>`
+- `AT+CHSTAT=<ch>,<onoff>`：设置，`<ch>` 频道号（A-E），`<on/off>` 0/1
+- `AT+QCHSTAT=<ch>`：专用查询,写频道对应`?M.val`,**变量与AT设置相反**，`<on/off>` 1/0
+- 交互样例
+```
+//写操作
+AT+CHSTAT=A,0
+Warning.txt=""
+AT+CHSTAT=Z,0
+Warning.txt="Parameter NG"  //频道号错误
+//读操作
+AT+QCHSTAT=A
+AM.val=0  //A频道处于关闭状态
+```
 
 ### 8. AT+CHPWR 族（频道功率，查询需带频道号）
 
 - `AT+CHPWR=<ch>,<coarse>,<fine>`：设置，频道号 + 粗功率档 + 细功率档
-- `AT+CHPWR=?`：查询格式 → `+CHPWR: CH=A-E, COARSE=0-9, FINE=0-2`
-- `AT+QCHPWR=<ch>`：专用查询 → `+QCHPWR: <ch>,<coarse>,<fine>`
+- 频道号（A-E）, 粗挡功率（0-9）, 细档功率（0-2）
+- `AT+QCHPWR=<ch>`：专用查询,粗调功率写`?R.val`,精调功率写`?F.val`
+- 交互样例
+```
+//写操作
+AT+CHPWR=A,1,1
+Warning.txt=""
+AT+CHPWR=A,1,5
+Warning.txt="Parameter NG"  //数值超限
+//读操作
+AT+QCHPWR=A
+AR.val=1
+AF.val=2  //A频道粗档功率为1，细档功率为2
+```
 
 ### 9. AT+BATT 族（电池电量）
 
-- `AT+BATT?`：查询电池电量百分比 → `+BATT: <1-100>`
-- `AT+BATT=?`：查询格式 → `+BATT: FORMAT=uint, RANGE=1-100`
-- 暂未接入 ADC，固定返回 `+BATT: 100`
+- `AT+BATT?`：查询电池电量百分比，带百分号写入BATT.txt
+- 暂未接入 ADC，固定返回100
+- 交互样例
+```
+AT+BATT?
+BATT.txt="100%"
+```
 
 ### 10. AT+GRO (设置是否频道传输功率)
 
 - `AT+GRO=<onoff>`：设置，是否频道传输功率`<onoff>` ON/OFF=0/1
-- `AT+GRO?`：查询当前值 → `+GRO: ON/OFF=0/1`
-- `AT+GRO=?`：查询格式 → `+GRO: bool`
-
-
-## 三、交互示例
-
+- `AT+GRO?`：查询当前值，写GRO.val，**变量与AT设置相反**，`<on/off>` 1/0
+- 交互样例
 ```
-AT+PSK=aB3xY9kL2mN8pQ5rT7wZ1cD4eF     → OK
-AT+PSK?                                 → +PSK: aB3xY9kL2mN8pQ5rT7wZ1cD4eF
-                                           OK
-AT+PSK=?                                → +PSK: FORMAT=Base62, LEN=20, CHARSET=0-9A-Za-z
-                                           OK
-AT+DEVID=1                           → OK
-AT+DEVID?                               → +DEVID: 1
-                                           OK
-AT+RADIO=5,36                   → OK
-AT+RADIO?                               → +RADIO: 5,36
-                                           OK
-AT+EPOCHADD                             → +EPOCH: 128
-                                           OK
-AT+TEST                                 → +TEST: PASS
-                                           OK
-AT+BATT?                                → +BATT: 100
-                                           OK
-AT+CHSTAT=A,1                           → OK
-AT+QCHSTAT=A                            → +QCHSTAT: A,1
-                                           OK
-AT+CHPWR=A,10,2                         → OK
-AT+QCHPWR=A                             → +QCHPWR: A,10,2
-                                           OK
+//写操作
+AT+GRO=0
+Warning.txt=""
+//读操作
+AT+GRO?
+GRO.val=1  //传输频道功率
 ```
+
 
 ## 四、要点说明
 
-- 三种指令语义固定：`AT+XXX=<值>` 设置，`AT+XXX?` 查询值，`AT+XXX=?` 查询数据格式。
+- 三种指令语义固定：`AT+XXX=<值>` 设置，`AT+XXX?` 查询值。
 - 仅 CHSTAT、CHPWR 因查询必须带频道号，保留 `AT+QCHSTAT=<ch>` / `AT+QCHPWR=<ch>` 专用查询，`Q` 前缀专用于此类带参查询。
 - 频率与信道互锁：`AT+RADIO=<freq>,<ch>` 必须同时设置且组合合法（见下表），单独改一个必定 `Parameter NG`。物理频道 A-E 用于 CHSTAT/CHPWR，与 RADIO 的 wifi 信道是不同概念。
-- 参数校验：非法参数返回 `+CME ERROR: Parameter NG`（参数非法）。
+- 参数校验：非法参数返回 `Warning.txt="Parameter NG"`（参数非法）。参数正确则操作`Warning.txt=""`
+- 不支持的指令（`AT+XXX=?` 格式查询、未知指令、裸 `AT`）统一响应 `Warning.txt="UNK command"`
 - 可用的频率与信道组合
 
 |频率/GHz|信道号|中心频率/MHz|

@@ -121,25 +121,29 @@ void my_gpio_isr(void *arg) { espnow_trigger_broadcast(); }
 - `s_frame_lock` 保护帧缓存：临界区内只做最长 19B 拷贝
 - UART 打印、HMAC、`esp_now_send` 全部在临界区外；两把锁不嵌套持有
 
-## 6. AT 指令（UART0 @ 115200，默认 console）
+## 6. AT 指令（外置 UART1 @ 115200 8N1：IO3 = TX，IO4 = RX）
 
-串口配置（sdkconfig 默认，无需改动）：`CONFIG_ESP_CONSOLE_UART_NUM=0`，`BAUDRATE=115200`，默认 UART0 GPIO。
+AT 指令走外置串口 UART1（`main/at_cmd.c` 内 `uart1_init()` 配置：`uart_set_pin(UART_NUM_1, TX=3, RX=4)`，115200 8N1，无流控）。
+UART0 console（sdkconfig 默认 `CONFIG_ESP_CONSOLE_UART_NUM=0`）保留为调试终端：UART1 收到的每行指令与发出的每条响应都会以字符串形式 `ESP_LOGI` 镜像到调试终端（`UART1 RX: ...` / `UART1 TX: ...`），方便对照调试。
 
-| 指令 | 响应 | 说明 |
+ESP32 作为从机，不返回 `OK`/`ERROR` 文本，而是直接发 HMI 控件指令，**每条指令以 `0xFF 0xFF 0xFF` 结尾**（见 `docs/ATProtocol.md`）：
+
+| 指令 | 响应（HMI 控件指令） | 说明 |
 |------|------|------|
-| `AT+PSK=<20 Base62>` / `AT+PSK?` / `AT+PSK=?` | `OK` / `+PSK: ...` / 格式 | 改 RAM，关机才写 NVS |
-| `AT+DEVID=<0-15>` / `?` / `=?` | 同上模式 | |
-| `AT+RADIO=<freq>,<ch>` / `AT+RADIO?` / `AT+RADIO=?` | `OK` / `+RADIO: <freq>,<ch>` / 格式 | 频率与信道互锁：24→ch 1-13，5→36,40,44,48,149,153,157,161,165，组合非法 NG |
-| `AT+EPOCHADD` | `+EPOCH: <新值>` | epoch++ |
-| `AT+CONT?` | `+CONT: <epoch>, <counter>` | |
-| `AT+TEST` | `+TEST: PASS` / `FAIL, ...` | **实际发送一帧广播**（走缓存路径） |
-| `AT+BATT?` / `AT+BATT=?` | `+BATT: 100` / 格式 | 电量百分比，暂未接 ADC，固定 100 |
-| `AT+CHSTAT=<A-E>,<0\|1>` / `=?` / `AT+QCHSTAT=<A-E>` | 设置/格式/查询 | |
-| `AT+CHPWR=<A-E>,<0-9>,<0-2>` / `=?` / `AT+QCHPWR=<A-E>` | 同上 | |
-| `AT+GRO=<0\|1>` / `?` / `=?` | 控制 4B/9B 载荷 | |
+| `AT+PSK=<20 Base62>` / `AT+PSK?` | `Warning.txt=""` / `Warning.txt="Parameter NG"`；查询回 `PSK_1.txt="?????"` … `PSK_4.txt="?????"`（20 字符切成 4×5） | 改 RAM，关机才写 NVS |
+| `AT+DEVID=<0-15>` / `AT+DEVID?` | `Warning.txt=""` / NG；查询回 `c3.val,c2.val,c1.val,c0.val`（c0=MSB bit3，c3=LSB bit0，按 c3→c0 顺序发） | |
+| `AT+RADIO=<24\|5>,<ch>` / `AT+RADIO?` | `Warning.txt=""` / NG；查询回 `Freq.txt="2.4G"\|"5G"` + `Band.txt="<ch>"` | 频率与信道互锁：24(2.4GHz)→ch 1-13，5(5GHz)→36,40,44,48,149,153,157,161,165，组合非法 NG |
+| `AT+EPOCHADD` | 成功：`Epc.val=<新epoch>` + `Warning.txt=""`；epoch 低 12 位全 1 时 `Warning.txt="counter runout"` | epoch++ 并刷新 Epc 控件 |
+| `AT+CONT?` | `Epc.val=<epoch>` + `cont.val=<counter>` | |
+| `AT+TEST` | `Warning.txt=""`；失败 `Warning.txt="counter runout"` / `"channel off"` | **实际发送一帧广播**（走缓存路径） |
+| `AT+BATT?` | `BATT.txt="100%"` | 电量百分比，暂未接 ADC，固定 100 |
+| `AT+CHSTAT=<A-E>,<0\|1>` / `AT+QCHSTAT=<A-E>` | `Warning.txt=""` / NG；查询回 `?M.val`（**与设置相反**：onoff=1→val=0） | |
+| `AT+CHPWR=<A-E>,<0-9>,<0-2>` / `AT+QCHPWR=<A-E>` | `Warning.txt=""` / NG；查询回 `?R.val=<coarse>` + `?F.val=<fine>`（原值） | |
+| `AT+GRO=<0\|1>` / `AT+GRO?` | `Warning.txt=""` / NG；查询回 `GRO.val`（**与设置相反**：gro=1→val=0） | 控制 4B/9B 载荷 |
 
-- 非法参数：`+CME ERROR: Parameter NG` + `ERROR`
-- `AT+TEST` 判定顺序：`epoch(12bit)==0xFFF && counter==0xFF` → `FAIL, counter runout`；A-E 全关 → `FAIL, channel off`；否则发一帧 → `PASS`
+- 不支持的指令（`=?` 格式查询、未知指令、裸 `AT`）：`Warning.txt="UNK command"`
+- HMI 发来的指令以 `\r\n` 结尾，ESP32 **不回显**；回给 HMI 的每条控件指令单独以 `0xFF 0xFF 0xFF` 结尾
+- `AT+TEST` 判定顺序：`epoch(12bit)==0xFFF && counter==0xFF` → `counter runout`；A-E 全关 → `channel off`；否则发一帧 → 清空 Warning
 - 每条 set 指令修改配置后触发 `rebuild_frame_cache()`（锁外、AT 任务上下文重算 HMAC）
 
 ## 7. 编译注意事项
