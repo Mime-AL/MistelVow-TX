@@ -149,18 +149,18 @@ AT+BATT?
 BATT.txt="100%"
 ```
 
-### 10. AT+GRO (设置是否频道传输功率)
+### 10. AT+GRO (设置协议 gro bit，即载荷是否传输 output level)
 
-- `AT+GRO=<onoff>`：设置，是否频道传输功率`<onoff>` ON/OFF=0/1
-- `AT+GRO?`：查询当前值，写GRO.val，**变量与AT设置相反**，`<on/off>` 1/0
+- `AT+GRO=<gro>`：设置，参数**就是协议 gro bit**：`0` = 载荷不传输 output level（精简包 4B+10B=14 字节）；`1` = 传输 output level（完整包 9B+10B=19 字节）
+- `AT+GRO?`：查询当前值，写 GRO.val，**变量与 AT 设置相反**：控件 `GRO.val=1` ⇔ `AT+GRO=0` ⇔ gro=0（不传 output level）；`GRO.val=0` ⇔ `AT+GRO=1` ⇔ gro=1（完整包）
 - 交互样例
 ```
-//写操作
+//写操作（控件置 1 时 HMI 发 AT+GRO=0 → gro=0，精简包不传 output level）
 AT+GRO=0
 Warning.txt=""
 //读操作
 AT+GRO?
-GRO.val=1  //传输频道功率
+GRO.val=1  //控件显示 1，对应 gro=0，载荷不传输 output level
 ```
 
 

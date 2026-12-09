@@ -310,8 +310,13 @@ static void cmd_chpwr(const char *arg, bool query)
 }
 
 /* AT+GRO=<0|1> / AT+GRO?
- * Query writes GRO.val; the HMI variable is the complement of the AT value:
- * gro=1 → GRO.val=0, gro=0 → GRO.val=1. */
+ * The AT parameter IS the protocol gro bit, stored as-is:
+ *   AT+GRO=0 → gro=0 → payload omits output levels (short frame 4B+10B=14B)
+ *   AT+GRO=1 → gro=1 → full frame with output levels (9B+10B=19B)
+ * The HMI control is the complement of the AT value:
+ *   GRO.val=1  ⇔  AT+GRO=0  ⇔  gro=0
+ *   GRO.val=0  ⇔  AT+GRO=1  ⇔  gro=1
+ * so the query writes GRO.val = !gro. */
 static void cmd_gro(const char *arg, char op)
 {
     if (op == '=') {
