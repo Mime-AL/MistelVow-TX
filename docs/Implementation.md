@@ -137,9 +137,9 @@ ESP32 作为从机，不返回 `OK`/`ERROR` 文本，而是直接发 HMI 控件�
 | `AT+CONT?` | `Epc.val=<epoch>` + `cont.val=<counter>` | |
 | `AT+TEST` | `Warning.txt=""`；失败 `Warning.txt="counter runout"` / `"channel off"` | **实际发送一帧广播**（走缓存路径） |
 | `AT+BATT?` | `BATT.txt="100%"` | 电量百分比，暂未接 ADC，固定 100 |
-| `AT+CHSTAT=<A-E>,<0\|1>` / `AT+QCHSTAT=<A-E>` | `Warning.txt=""` / NG；查询回 `?M.val`（**与设置相反**：onoff=1→val=0） | |
+| `AT+CHSTAT=<A-E>,<p>` / `AT+QCHSTAT=<A-E>` | `Warning.txt=""` / NG；查询回 `?M.val`=channel bit（0=关,1=开） | AT 参数 p 与 channel bit 相反：p=1→bit=0 关闭（控件 ?M.val=0 ⇔ AT=1 ⇔ bit=0） |
 | `AT+CHPWR=<A-E>,<0-9>,<0-2>` / `AT+QCHPWR=<A-E>` | `Warning.txt=""` / NG；查询回 `?R.val=<coarse>` + `?F.val=<fine>`（原值） | |
-| `AT+GRO=<0\|1>` / `AT+GRO?` | `Warning.txt=""` / NG；查询回 `GRO.val`（**与设置相反**：gro=1→val=0） | 控制 4B/9B 载荷 |
+| `AT+GRO=<0\|1>` / `AT+GRO?` | `Warning.txt=""` / NG；查询回 `GRO.val=!gro`（控件 1 ⇔ AT+GRO=0 ⇔ gro=0） | AT 参数即协议 gro bit：gro=0 精简包 14B（不传 output level），gro=1 完整包 19B |
 
 - 不支持的指令（`=?` 格式查询、未知指令、裸 `AT`）：`Warning.txt="UNK command"`
 - HMI 发来的指令以 `\r\n` 结尾，ESP32 **不回显**；回给 HMI 的每条控件指令单独以 `0xFF 0xFF 0xFF` 结尾

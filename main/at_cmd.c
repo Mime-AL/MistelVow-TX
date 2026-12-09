@@ -248,31 +248,34 @@ static void cmd_test(void)
     }
 }
 
-/* AT+CHSTAT=<ch>,<onoff> / AT+QCHSTAT=<ch>
- * Query writes ?M.val (M = channel letter); the HMI variable is the
- * complement of the AT value: onoff=1 → ?M.val=0, onoff=0 → ?M.val=1. */
+/* AT+CHSTAT=<ch>,<p> / AT+QCHSTAT=<ch>
+ * The AT parameter p is the COMPLEMENT of the frame channel bit:
+ *   AT+CHSTAT=A,1 → channel bit=0 → channel OFF
+ *   AT+CHSTAT=A,0 → channel bit=1 → channel ON
+ * The HMI control equals the channel bit (?M.val = onoff), so it is the
+ * complement of the AT parameter: AM.val=0 ⇔ AT+CHSTAT=A,1 ⇔ bit=0 (off). */
 static void cmd_chstat(const char *arg, bool query)
 {
     if (query) {
-        /* AT+QCHSTAT=<ch> */
+        /* AT+QCHSTAT=<ch> → ?M.val = channel bit (0=off, 1=on) */
         if (arg == NULL || strlen(arg) != 1) { warn_ng(); return; }
         int idx = parse_ch_letter(arg[0]);
         if (idx < 0) { warn_ng(); return; }
         portENTER_CRITICAL(s_lock);
         int onoff = s_cfg->ch[idx].onoff;
         portEXIT_CRITICAL(s_lock);
-        hmi_cmd("%cM.val=%d", 'A' + idx, onoff ? 0 : 1);
+        hmi_cmd("%cM.val=%d", 'A' + idx, onoff);
         return;
     }
-    /* AT+CHSTAT=<ch>,<onoff> */
+    /* AT+CHSTAT=<ch>,<p> → store channel bit = !p */
     char ch_s[8], onoff_s[8];
     if (arg == NULL || sscanf(arg, "%7[^,],%7s", ch_s, onoff_s) != 2) { warn_ng(); return; }
     int idx = parse_ch_letter(ch_s[0]);
     if (idx < 0 || strlen(ch_s) != 1) { warn_ng(); return; }
-    int onoff = parse_int(onoff_s);
-    if (onoff != 0 && onoff != 1) { warn_ng(); return; }
+    int p = parse_int(onoff_s);
+    if (p != 0 && p != 1) { warn_ng(); return; }
     portENTER_CRITICAL(s_lock);
-    s_cfg->ch[idx].onoff = (uint8_t)onoff;
+    s_cfg->ch[idx].onoff = (uint8_t)(p ? 0 : 1);
     portEXIT_CRITICAL(s_lock);
     notify_cfg_changed();
     warn_clear();

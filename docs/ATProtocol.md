@@ -107,18 +107,18 @@ Warning.txt="channel off"  //所有通道关闭时
 
 ### 7. AT+CHSTAT 族（频道工作状态，查询需带频道号）
 
-- `AT+CHSTAT=<ch>,<onoff>`：设置，`<ch>` 频道号（A-E），`<on/off>` 0/1
-- `AT+QCHSTAT=<ch>`：专用查询,写频道对应`?M.val`,**变量与AT设置相反**，`<on/off>` 1/0
+- `AT+CHSTAT=<ch>,<p>`：设置，`<ch>` 频道号（A-E）。参数 `p` 与帧内 channel bit **相反**：`p=1` → channel bit=0（通道关闭）；`p=0` → channel bit=1（通道开启）。即控件 `?M.val=0` 时 HMI 发 `AT+CHSTAT=<ch>,1`，通道关闭
+- `AT+QCHSTAT=<ch>`：专用查询，写频道对应 `?M.val` = 帧内 channel bit（`0`=关闭，`1`=开启），与 AT 设置参数相反
 - 交互样例
 ```
-//写操作
-AT+CHSTAT=A,0
+//写操作（控件置 0 时 HMI 发 AT+CHSTAT=A,1 → channel bit=0，A 通道关闭）
+AT+CHSTAT=A,1
 Warning.txt=""
 AT+CHSTAT=Z,0
 Warning.txt="Parameter NG"  //频道号错误
 //读操作
 AT+QCHSTAT=A
-AM.val=0  //A频道处于关闭状态
+AM.val=0  //channel bit=0，A频道处于关闭状态
 ```
 
 ### 8. AT+CHPWR 族（频道功率，查询需带频道号）
