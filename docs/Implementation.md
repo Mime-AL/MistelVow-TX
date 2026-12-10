@@ -64,6 +64,7 @@ typedef struct {
 | `wich` | u8 | WiFi 信道号 |
 | `gro` | u8 | 0/1 是否带功率载荷 |
 | `chcfg` | blob 20B | 5 × `{onoff, coarse, fine, lamp}`（写入 NVS 时 lamp 被清零，不持久化） |
+| `pre0`–`pre4` | blob 20B ×5 | 5 组预设（slot 1-5），每组 5 × `{onoff, coarse, fine, lamp}`，lamp 写入时清零；与 `chcfg` 独立维护 |
 
 ## 4. 广播帧格式（见 BroadcastProtocol.xlsx）
 
@@ -148,6 +149,8 @@ ESP32 作为从机，不返回 `OK`/`ERROR` 文本，而是直接发 HMI 控件�
 | `AT+CHPWR=<A-E>,<0-9>,<0-2>` / `AT+QCHPWR=<A-E>` | `Warning.txt=""` / NG；查询回 `?R.val=<coarse>` + `?F.val=<fine>`（原值） | |
 | `AT+GRO=<0\|1>` / `AT+GRO?` | `Warning.txt=""` / NG；查询回 `GRO.val=!gro`（控件 1 ⇔ AT+GRO=0 ⇔ gro=0） | AT 参数即协议 gro bit：gro=0 精简包 14B（不传 output level），gro=1 完整包 19B |
 | `AT+LAMP=<A-E>,<1\|2>` / `AT+QLAMP=<A-E>` | `Warning.txt=\"\"` / NG；查询回 `L?.txt=\"on\"`/`\"off\"` | 1=造型灯开，2=造型灯关；lamp 只在 RAM 中，重启清零不持久化 |
+| `AT+PRELOAD=<1-5>` | `Warning.txt=\"\"` / NG（槽位超限）；NVS 读预设到 RAM 的 ch（onoff/coarse/fine），lamp 不受影响，触发重建帧缓存 | 预设与 `chcfg` 是两套独立 NVS key（`pre0`-`pre4`） |
+| `AT+PRESAVE=<1-5>` | `Warning.txt=\"\"` / NG（槽位超限）；当前 ch 快照写入对应预设 slot（lamp 清零） | 只写 `preN`，不影响 `chcfg` |
 
 - 不支持的指令（`=?` 格式查询、未知指令、裸 `AT`）：`Warning.txt="UNK command"`
 - HMI 发来的指令以 `\r\n` 结尾，ESP32 **不回显**；回给 HMI 的每条控件指令单独以 `0xFF 0xFF 0xFF` 结尾

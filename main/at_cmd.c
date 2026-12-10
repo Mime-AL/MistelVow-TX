@@ -371,6 +371,51 @@ static void cmd_lamp(const char *arg, bool query)
     warn_clear();
 }
 
+/* AT+PRELOAD=<slot> — load preset slot (1-5) from NVS into RAM.
+ * The preset holds onoff/coarse/fine for CH A-E; lamp is RAM-only and
+ * is NOT touched by the preset (keeps its current runtime value).
+ * AT+PRESAVE=<slot> — save current RAM ch config (onoff/coarse/fine,
+ * lamp cleared) into NVS preset slot (1-5).
+ * Both are set-only commands (op must be '='). */
+static void cmd_preload(const char *arg, char op)
+{
+    if (op != '=') { warn_unk(); return; }
+    int slot = parse_int(arg);
+    if (slot < 1 || slot > NUM_PRESETS) { warn_ng(); return; }
+    ch_cfg_t pre[NUM_CHANNELS];
+    if (nvs_storage_get_preset((uint8_t)slot, pre) != ESP_OK) {
+        warn_msg("NVS error");
+        return;
+    }
+    portENTER_CRITICAL(s_lock);
+    for (int i = 0; i < NUM_CHANNELS; i++) {
+        s_cfg->ch[i].onoff  = pre[i].onoff;
+        s_cfg->ch[i].coarse = pre[i].coarse;
+        s_cfg->ch[i].fine   = pre[i].fine;
+        /* lamp is not part of the preset: keep current RAM value */
+    }
+    portEXIT_CRITICAL(s_lock);
+    notify_cfg_changed();
+    warn_clear();
+}
+
+static void cmd_presave(const char *arg, char op)
+{
+    if (op != '=') { warn_unk(); return; }
+    int slot = parse_int(arg);
+    if (slot < 1 || slot > NUM_PRESETS) { warn_ng(); return; }
+    ch_cfg_t snap[NUM_CHANNELS];
+    portENTER_CRITICAL(s_lock);
+    memcpy(snap, s_cfg->ch, sizeof(snap));
+    portEXIT_CRITICAL(s_lock);
+    /* set_preset clears lamp in the persisted copy */
+    if (nvs_storage_set_preset((uint8_t)slot, snap) != ESP_OK) {
+        warn_msg("NVS error");
+        return;
+    }
+    warn_clear();
+}
+
 /* AT+PSK=<20 Base62 chars> / AT+PSK?
  * Query splits the 20 chars left-to-right into 4 groups of 5 and writes
  * PSK_1.txt .. PSK_4.txt. */
@@ -454,6 +499,8 @@ static void process_at(char *line)
     else if (strcmp(name, "CHPWR") == 0)    cmd_chpwr(arg, is_q);
     else if (strcmp(name, "GRO") == 0)      cmd_gro(arg, op);
     else if (strcmp(name, "LAMP") == 0)     cmd_lamp(arg, is_q);
+    else if (strcmp(name, "PRELOAD") == 0)  cmd_preload(arg, op);
+    else if (strcmp(name, "PRESAVE") == 0)  cmd_presave(arg, op);
     else warn_unk();
 }
 

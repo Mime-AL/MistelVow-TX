@@ -165,7 +165,8 @@ GRO.val=1  //控件显示 1，对应 gro=0，载荷不传输 output level
 
 ### 11. AT+PRELOAD (读取预设)
 
-- `AT+PRELOAD=<slot>`：读取预设,范围`1~5`；将NVS中的对应Slot的预设调到内存
+- `AT+PRELOAD=<slot>`：读取预设,范围`1~5`；将NVS中对应Slot（key `pre0`~`pre4`）的预设调到内存，覆盖 A-E 的开关状态与功率（onoff/coarse/fine），不影响造型灯（lamp 为 RAM only）
+- 预设与当前配置（`chcfg`）是两套独立的 NVS key，互不影响
 ```
 //写操作
 AT+PRELOAD=1
@@ -176,9 +177,9 @@ Warning.txt="Parameter NG"  //槽位超限
 
 ### 12. AT+PRESAVE (保存预设)
 
-- `AT+PRESAVE=<slot>`：读取预设,范围`1~5`；将当前灯组设置（5个开关状态、粗调功率、精调功率）保存到对应的NVS Slot
+- `AT+PRESAVE=<slot>`：保存预设,范围`1~5`；将当前灯组设置（5个开关状态、粗调功率、精调功率）保存到对应的NVS Slot（`pre0`~`pre4`），写入时 lamp 被清零；只写预设 slot，不影响 `chcfg`
 ```
-//写操作（控件置 1 时 HMI 发 AT+GRO=0 → gro=0，精简包不传 output level）
+//写操作
 AT+PRESAVE=1
 Warning.txt=""
 AT+PRESAVE=8

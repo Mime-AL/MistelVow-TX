@@ -19,11 +19,13 @@ extern "C" {
 #define NVS_KEY_WIFI_CH     "wich"      /* u8, wifi channel number */
 #define NVS_KEY_GRO         "gro"       /* u8, 0/1 — whether to include power levels */
 #define NVS_KEY_CHCFG       "chcfg"     /* blob, 5 x ch_cfg_t */
+#define NVS_KEY_PRESET_BASE "pre"       /* pre0..pre4: 5 preset slots (slot 1-5), each blob 5 x ch_cfg_t */
 
 /* PSK length — 20 Base62 characters, used directly as HMAC-SHA256 key */
 #define PSK_LEN             20
 
 #define NUM_CHANNELS        5           /* CH A-E */
+#define NUM_PRESETS         5           /* preset slots 1-5 */
 
 /* Per-channel configuration: on/off + power level + lamp (modelling light).
  * lamp is NOT persisted to NVS — every boot all lamps default to off. */
@@ -85,6 +87,12 @@ esp_err_t nvs_storage_increment_counter(uint8_t *new_counter);
 /* --- Channel config array (5 x ch_cfg_t) --- */
 esp_err_t nvs_storage_get_chcfg(ch_cfg_t cfg[NUM_CHANNELS]);
 esp_err_t nvs_storage_set_chcfg(const ch_cfg_t cfg[NUM_CHANNELS]);
+
+/* --- Presets (5 slots, slot = 1..5, NVS key "pre0".."pre4") ---
+ * Each preset stores ch_cfg_t[5] (onoff + coarse + fine per channel A-E).
+ * lamp is NOT persisted in presets (cleared on write, zero on default). */
+esp_err_t nvs_storage_get_preset(uint8_t slot, ch_cfg_t cfg[NUM_CHANNELS]);
+esp_err_t nvs_storage_set_preset(uint8_t slot, const ch_cfg_t cfg[NUM_CHANNELS]);
 
 #ifdef __cplusplus
 }

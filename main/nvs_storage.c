@@ -3,6 +3,7 @@
 #include "esp_log.h"
 #include "sdkconfig.h"
 #include <string.h>
+#include <stdio.h>
 
 static const char *TAG = "nvs_storage";
 static nvs_handle_t s_handle = 0;
@@ -173,7 +174,16 @@ esp_err_t nvs_storage_get_chcfg(ch_cfg_t cfg[NUM_CHANNELS])
     size_t len = sizeof(ch_cfg_t) * NUM_CHANNELS;
     /* default: all channels off, coarse=0, fine=0, lamp=0 */
     static const ch_cfg_t def[NUM_CHANNELS] = {{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0}};
-    return nvs_storage_get_blob(NVS_KEY_CHCFG, cfg, &len, def, sizeof(def));
+    esp_err_t ret = nvs_get_blob(s_handle, NVS_KEY_CHCFG, cfg, &len);
+    if (ret == ESP_ERR_NVS_NOT_FOUND ||
+        (ret == ESP_OK && len != sizeof(ch_cfg_t) * NUM_CHANNELS)) {
+        /* missing, or stale layout from an older firmware (3-field ch_cfg_t):
+         * restore defaults and persist them with the current layout */
+        ESP_LOGW(TAG, "chcfg missing or stale size (%d), restoring defaults", (int)len);
+        memcpy(cfg, def, sizeof(def));
+        return nvs_storage_set_chcfg(cfg);
+    }
+    return ret;
 }
 
 esp_err_t nvs_storage_set_chcfg(const ch_cfg_t cfg[NUM_CHANNELS])
@@ -186,6 +196,40 @@ esp_err_t nvs_storage_set_chcfg(const ch_cfg_t cfg[NUM_CHANNELS])
         tmp[i].lamp = 0;
     }
     return nvs_storage_set_blob(NVS_KEY_CHCFG, tmp, sizeof(tmp));
+}
+
+/* ---------- presets (5 slots: slot 1-5 -> NVS key "pre0".."pre4") ---------- */
+
+esp_err_t nvs_storage_get_preset(uint8_t slot, ch_cfg_t cfg[NUM_CHANNELS])
+{
+    if (slot < 1 || slot > NUM_PRESETS) return ESP_ERR_INVALID_ARG;
+    char key[8];
+    snprintf(key, sizeof(key), NVS_KEY_PRESET_BASE "%d", slot - 1);
+    size_t len = sizeof(ch_cfg_t) * NUM_CHANNELS;
+    /* default: all channels off, coarse=0, fine=0, lamp=0 */
+    static const ch_cfg_t def[NUM_CHANNELS] = {{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0}};
+    esp_err_t ret = nvs_get_blob(s_handle, key, cfg, &len);
+    if (ret == ESP_ERR_NVS_NOT_FOUND ||
+        (ret == ESP_OK && len != sizeof(ch_cfg_t) * NUM_CHANNELS)) {
+        ESP_LOGW(TAG, "preset %d missing or stale size (%d), using defaults", slot, (int)len);
+        memcpy(cfg, def, sizeof(def));
+        return nvs_storage_set_preset(slot, cfg);
+    }
+    return ret;
+}
+
+esp_err_t nvs_storage_set_preset(uint8_t slot, const ch_cfg_t cfg[NUM_CHANNELS])
+{
+    if (slot < 1 || slot > NUM_PRESETS) return ESP_ERR_INVALID_ARG;
+    char key[8];
+    snprintf(key, sizeof(key), NVS_KEY_PRESET_BASE "%d", slot - 1);
+    /* lamp is RAM-only: clear it in the persisted copy */
+    ch_cfg_t tmp[NUM_CHANNELS];
+    memcpy(tmp, cfg, sizeof(tmp));
+    for (int i = 0; i < NUM_CHANNELS; i++) {
+        tmp[i].lamp = 0;
+    }
+    return nvs_storage_set_blob(key, tmp, sizeof(tmp));
 }
 
 /* ---------- load / save all ---------- */
