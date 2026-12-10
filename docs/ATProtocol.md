@@ -163,6 +163,42 @@ AT+GRO?
 GRO.val=1  //控件显示 1，对应 gro=0，载荷不传输 output level
 ```
 
+### 11. AT+PRELOAD (读取预设)
+
+- `AT+PRELOAD=<slot>`：读取预设,范围`1~5`；将NVS中的对应Slot的预设调到内存
+```
+//写操作
+AT+PRELOAD=1
+Warning.txt=""
+AT+PRELOAD=8
+Warning.txt="Parameter NG"  //槽位超限
+```
+
+### 12. AT+PRESAVE (保存预设)
+
+- `AT+PRESAVE=<slot>`：读取预设,范围`1~5`；将当前灯组设置（5个开关状态、粗调功率、精调功率）保存到对应的NVS Slot
+```
+//写操作（控件置 1 时 HMI 发 AT+GRO=0 → gro=0，精简包不传 output level）
+AT+PRESAVE=1
+Warning.txt=""
+AT+PRESAVE=8
+Warning.txt="Parameter NG"  //槽位超限
+```
+
+### 12. AT+LAMP族 (操作造型灯)
+- `AT+LAMP=<ch>,<on/off>`：设置，频道号（A-E），`<on/off>=<1/2>`,1为开启，2为关闭
+- `AT+QLAMP=<ch>`：专用查询,开关写`L?.txt`
+- 交互样例
+```
+//写操作
+AT+LAMP=A,1
+Warning.txt=""
+AT+LAMP=F,1
+Warning.txt="Parameter NG"  //频道号超限
+//读操作
+AT+QLAMP=A
+LA.txt="on"  //造型灯开
+```
 
 ## 四、要点说明
 
@@ -171,6 +207,9 @@ GRO.val=1  //控件显示 1，对应 gro=0，载荷不传输 output level
 - 频率与信道互锁：`AT+RADIO=<freq>,<ch>` 必须同时设置且组合合法（见下表），单独改一个必定 `Parameter NG`。物理频道 A-E 用于 CHSTAT/CHPWR，与 RADIO 的 wifi 信道是不同概念。
 - 参数校验：非法参数返回 `Warning.txt="Parameter NG"`（参数非法）。参数正确则操作`Warning.txt=""`
 - 不支持的指令（`AT+XXX=?` 格式查询、未知指令、裸 `AT`）统一响应 `Warning.txt="UNK command"`
+- 广播帧 bit30（从1计第31bit，Channel state 之后）为闪光状态位：`0`=触发闪光（引闪器正常工作状态），`1`=不闪光（用于开关造型灯、精简包传输配置设功率等场景）
+- CH output level 每字节位布局：高 2 bit = 精调功率 fine（0-2），中间 1 bit = 造型灯开关 lamp（1=开，0=关），低 5 bit = 粗调功率 coarse（0-9）
+- 造型灯（lamp）不持久化：每次启动所有造型灯默认关闭，仅在内存中保持
 - 可用的频率与信道组合
 
 |频率/GHz|信道号|中心频率/MHz|

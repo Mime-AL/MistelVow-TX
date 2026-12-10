@@ -171,14 +171,21 @@ esp_err_t nvs_storage_increment_counter(uint8_t *new_counter)
 esp_err_t nvs_storage_get_chcfg(ch_cfg_t cfg[NUM_CHANNELS])
 {
     size_t len = sizeof(ch_cfg_t) * NUM_CHANNELS;
-    /* default: all channels off, coarse=0, fine=0 */
-    static const ch_cfg_t def[NUM_CHANNELS] = {{0,0,0},{0,0,0},{0,0,0},{0,0,0},{0,0,0}};
+    /* default: all channels off, coarse=0, fine=0, lamp=0 */
+    static const ch_cfg_t def[NUM_CHANNELS] = {{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0}};
     return nvs_storage_get_blob(NVS_KEY_CHCFG, cfg, &len, def, sizeof(def));
 }
 
 esp_err_t nvs_storage_set_chcfg(const ch_cfg_t cfg[NUM_CHANNELS])
 {
-    return nvs_storage_set_blob(NVS_KEY_CHCFG, cfg, sizeof(ch_cfg_t) * NUM_CHANNELS);
+    /* lamp is RAM-only and must NOT be persisted: zero it in the copy we
+     * write to NVS so a stale lamp value never survives a reboot. */
+    ch_cfg_t tmp[NUM_CHANNELS];
+    memcpy(tmp, cfg, sizeof(tmp));
+    for (int i = 0; i < NUM_CHANNELS; i++) {
+        tmp[i].lamp = 0;
+    }
+    return nvs_storage_set_blob(NVS_KEY_CHCFG, tmp, sizeof(tmp));
 }
 
 /* ---------- load / save all ---------- */
@@ -208,8 +215,17 @@ esp_err_t nvs_storage_load_all(device_cfg_t *cfg, const uint8_t default_psk[PSK_
     ret = nvs_storage_get_u8(NVS_KEY_GRO, &cfg->gro, 0);
     if (ret != ESP_OK) return ret;
 
+    /* flash is RAM-only: trigger-flash (0) is the normal state, never
+     * loaded from NVS. Config-transfer frames set it to 1 at runtime. */
+    cfg->flash = 0;
+
     ret = nvs_storage_get_chcfg(cfg->ch);
     if (ret != ESP_OK) return ret;
+
+    /* lamp is RAM-only: force all modelling lamps off at every boot */
+    for (int i = 0; i < NUM_CHANNELS; i++) {
+        cfg->ch[i].lamp = 0;
+    }
 
     ESP_LOGI(TAG, "Config loaded: devid=%d epoch=%lu counter=%d freq=%d ch=%d gro=%d",
              cfg->devid, (unsigned long)cfg->epoch, cfg->counter,

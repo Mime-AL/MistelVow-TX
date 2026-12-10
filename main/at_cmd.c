@@ -340,6 +340,37 @@ static void cmd_gro(const char *arg, char op)
     }
 }
 
+/* AT+LAMP=<ch>,<on/off> / AT+QLAMP=<ch>
+ * AT parameter: 1 = lamp on, 2 = lamp off (per ATProtocol.md).
+ * Internal lamp field: 1 = on, 0 = off. Lamp is RAM-only (not persisted).
+ * Query writes L?.txt = "on" / "off". */
+static void cmd_lamp(const char *arg, bool query)
+{
+    if (query) {
+        /* AT+QLAMP=<ch> */
+        if (arg == NULL || strlen(arg) != 1) { warn_ng(); return; }
+        int idx = parse_ch_letter(arg[0]);
+        if (idx < 0) { warn_ng(); return; }
+        portENTER_CRITICAL(s_lock);
+        int lamp = s_cfg->ch[idx].lamp;
+        portEXIT_CRITICAL(s_lock);
+        hmi_cmd("L%c.txt=\"%s\"", 'A' + idx, lamp ? "on" : "off");
+        return;
+    }
+    /* AT+LAMP=<ch>,<1|2> */
+    char ch_s[8], onoff_s[8];
+    if (arg == NULL || sscanf(arg, "%7[^,],%7s", ch_s, onoff_s) != 2) { warn_ng(); return; }
+    int idx = parse_ch_letter(ch_s[0]);
+    if (idx < 0 || strlen(ch_s) != 1) { warn_ng(); return; }
+    int p = parse_int(onoff_s);
+    if (p != 1 && p != 2) { warn_ng(); return; }
+    portENTER_CRITICAL(s_lock);
+    s_cfg->ch[idx].lamp = (uint8_t)(p == 1 ? 1 : 0);
+    portEXIT_CRITICAL(s_lock);
+    notify_cfg_changed();
+    warn_clear();
+}
+
 /* AT+PSK=<20 Base62 chars> / AT+PSK?
  * Query splits the 20 chars left-to-right into 4 groups of 5 and writes
  * PSK_1.txt .. PSK_4.txt. */
@@ -422,6 +453,7 @@ static void process_at(char *line)
     else if (strcmp(name, "CHSTAT") == 0)   cmd_chstat(arg, is_q);
     else if (strcmp(name, "CHPWR") == 0)    cmd_chpwr(arg, is_q);
     else if (strcmp(name, "GRO") == 0)      cmd_gro(arg, op);
+    else if (strcmp(name, "LAMP") == 0)     cmd_lamp(arg, is_q);
     else warn_unk();
 }
 

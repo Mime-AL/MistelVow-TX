@@ -25,11 +25,13 @@ extern "C" {
 
 #define NUM_CHANNELS        5           /* CH A-E */
 
-/* Per-channel configuration: on/off + power level */
+/* Per-channel configuration: on/off + power level + lamp (modelling light).
+ * lamp is NOT persisted to NVS — every boot all lamps default to off. */
 typedef struct {
     uint8_t onoff;                      /* 0 or 1 */
-    uint8_t coarse;                     /* coarse power level, 0-9 (low 6 bit of the per-channel byte) */
+    uint8_t coarse;                     /* coarse power level, 0-9 (low 5 bit of the per-channel byte) */
     uint8_t fine;                       /* fine power level, 0-2 (high 2 bit of the per-channel byte) */
+    uint8_t lamp;                       /* modelling lamp on/off: 1=on, 0=off (RAM only, not persisted) */
 } ch_cfg_t;
 
 /* All device configuration kept in RAM at runtime.
@@ -42,7 +44,8 @@ typedef struct {
     uint8_t  freq;                      /* working frequency: 24 or 5 (GHz) */
     uint8_t  wifi_ch;                   /* wifi channel number */
     uint8_t  gro;                       /* 0/1: include power levels in broadcast payload */
-    ch_cfg_t ch[NUM_CHANNELS];          /* per-channel (A-E) on/off + power */
+    uint8_t  flash;                     /* flash bit in frame: 0 = trigger flash (normal), 1 = no flash (config transfer) */
+    ch_cfg_t ch[NUM_CHANNELS];          /* per-channel (A-E) on/off + power + lamp */
 } device_cfg_t;
 
 /* Load all config from NVS into cfg. On first boot (keys missing),

@@ -43,9 +43,12 @@ typedef struct {
     uint8_t  freq;           // 24 或 5（GHz）
     uint8_t  wifi_ch;        // WiFi 信道号
     uint8_t  gro;            // 0/1：载荷是否带功率（4B 精简 / 9B 完整）
-    ch_cfg_t ch[5];          // A-E 通道：{onoff, coarse 0-9, fine 0-2}
+    uint8_t  flash;          // 帧内 bit30：0=触发闪光（正常），1=不闪光（配置传输）；RAM only，默认 0
+    ch_cfg_t ch[5];          // A-E 通道：{onoff, coarse 0-9, fine 0-2, lamp 0/1}
 } device_cfg_t;
 ```
+
+**lamp 不持久化**：`ch_cfg_t.lamp` 只在 RAM 中有效，`nvs_storage_load_all()` 每次启动强制清零，`nvs_storage_set_chcfg()` 写 NVS 前将 lamp 清零，重启后所有造型灯默认关闭。
 
 **持久化策略**：AT 指令只修改 RAM 中的 `s_cfg`，不写 NVS。关机时（时序待设计）调用 `nvs_storage_save_all(&s_cfg)` 一次性写入。启动时 `load_all` 读回，首次启动用 Kconfig 默认值写入。
 
@@ -60,7 +63,7 @@ typedef struct {
 | `freq` | u8 | 24 或 5 |
 | `wich` | u8 | WiFi 信道号 |
 | `gro` | u8 | 0/1 是否带功率载荷 |
-| `chcfg` | blob 15B | 5 × `{onoff, coarse, fine}` |
+| `chcfg` | blob 20B | 5 × `{onoff, coarse, fine, lamp}`（写入 NVS 时 lamp 被清零，不持久化） |
 
 ## 4. 广播帧格式（见 BroadcastProtocol.xlsx）
 
@@ -72,19 +75,23 @@ MSB 优先打包（`bcast_put_bits` 按 bit 偏移写入）：
          bit  4- 7  Epoch 高 4 bit
   Byte2  bit  8-15  Epoch 低 8 bit（共 12 bit）
   Byte3  bit 16-23  Counter (8)
-  Byte4  bit 24-29  Channel state (6)
-              bit24 = GRO（是否带功率）
+  Byte4  bit 24-31  Channel state + flash (8)
+              bit24    = GRO（是否带功率）
               bit25-29 = CH A-E 开关
-         bit 30-31  恒为 0（Byte4 后两个空位永远补 0）
-  Byte5  bit 32-39  CH A 功率 1B [fine:2|coarse:6]   ← 仅 GRO=1
-  Byte6  bit 40-47  CH B 功率 1B [fine:2|coarse:6]
-  Byte7  bit 48-55  CH C 功率 1B [fine:2|coarse:6]
-  Byte8  bit 56-63  CH D 功率 1B [fine:2|coarse:6]
-  Byte9  bit 64-71  CH E 功率 1B [fine:2|coarse:6]
+              bit30    = flash：0=触发闪光（正常引闪），1=不闪光（配置传输：开关造型灯/精简包设功率）
+              bit31    = 恒为 0
+  Byte5  bit 32-39  CH A output level 1B [fine:2|lamp:1|coarse:5]   ← 仅 GRO=1
+  Byte6  bit 40-47  CH B output level 1B [fine:2|lamp:1|coarse:5]
+  Byte7  bit 48-55  CH C output level 1B [fine:2|lamp:1|coarse:5]
+  Byte8  bit 56-63  CH D output level 1B [fine:2|lamp:1|coarse:5]
+  Byte9  bit 64-71  CH E output level 1B [fine:2|lamp:1|coarse:5]
 
 hash: HMAC-SHA256(PSK, 实际载荷) 取前 10 字节，追加在载荷之后
 传输长度: GRO=0 → 14 字节（4+10，HMAC 从 Byte5 开始）；GRO=1 → 19 字节（9+10，HMAC 从 Byte10 开始）
 ```
+
+- output level 每字节位布局：高 2 bit = fine（精调 0-2），中间 1 bit = lamp（造型灯，1=开 0=关），低 5 bit = coarse（粗调 0-9，原 6 bit 缩减为 5 bit）
+- flash 位（bit30）：该设备为闪光灯引闪器，触发闪光（bit=0）是正常广播状态；传输配置而不闪光时置 1（用于开关造型灯、精简包设置功率等场景）
 
 - HMAC 用 PSA Crypto：`psa_mac_compute(PSA_ALG_HMAC(PSA_ALG_SHA_256))`（ESP-IDF 6.1.1 的 mbedTLS 3.6 无公开 `mbedtls/sha256.h`，只能走 PSA）
 - PSK 为 CSPRNG 生成的 20 字符 Base62，直接作为 HMAC key，无需 KDF 派生（高熵随机串 + 单一用途）
@@ -140,6 +147,7 @@ ESP32 作为从机，不返回 `OK`/`ERROR` 文本，而是直接发 HMI 控件�
 | `AT+CHSTAT=<A-E>,<p>` / `AT+QCHSTAT=<A-E>` | `Warning.txt=""` / NG；查询回 `?M.val`=channel bit（0=关,1=开） | AT 参数 p 与 channel bit 相反：p=1→bit=0 关闭（控件 ?M.val=0 ⇔ AT=1 ⇔ bit=0） |
 | `AT+CHPWR=<A-E>,<0-9>,<0-2>` / `AT+QCHPWR=<A-E>` | `Warning.txt=""` / NG；查询回 `?R.val=<coarse>` + `?F.val=<fine>`（原值） | |
 | `AT+GRO=<0\|1>` / `AT+GRO?` | `Warning.txt=""` / NG；查询回 `GRO.val=!gro`（控件 1 ⇔ AT+GRO=0 ⇔ gro=0） | AT 参数即协议 gro bit：gro=0 精简包 14B（不传 output level），gro=1 完整包 19B |
+| `AT+LAMP=<A-E>,<1\|2>` / `AT+QLAMP=<A-E>` | `Warning.txt=\"\"` / NG；查询回 `L?.txt=\"on\"`/`\"off\"` | 1=造型灯开，2=造型灯关；lamp 只在 RAM 中，重启清零不持久化 |
 
 - 不支持的指令（`=?` 格式查询、未知指令、裸 `AT`）：`Warning.txt="UNK command"`
 - HMI 发来的指令以 `\r\n` 结尾，ESP32 **不回显**；回给 HMI 的每条控件指令单独以 `0xFF 0xFF 0xFF` 结尾
