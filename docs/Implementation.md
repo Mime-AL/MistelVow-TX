@@ -14,6 +14,7 @@ main/
 ├── nvs_storage.h/c         NVS 键值对定义 + load_all / save_all
 ├── broadcast.h/c           广播帧打包（载荷 + HMAC-SHA256 hash）
 ├── at_cmd.h/c              UART AT 指令解析器（全部指令族）
+├── channel_scan.h/c        AT+SCAN 信道扫描（promiscuous 模式收帧统计）
 ├── Kconfig.projbuild       编译期默认配置（默认 PSK、信道等）
 └── CMakeLists.txt          依赖: nvs_flash esp_event esp_netif esp_wifi mbedtls
 ```
@@ -111,6 +112,9 @@ GPIO ISR ──► espnow_trigger_broadcast()        [IRAM_ATTR, ISR-safe]
   └─ after_send()            counter++（临界区）→ rebuild_frame_cache()（任务上下文算 HMAC，为下次准备）
 ```
 
+- **空口速率**：ESP-NOW 广播 peer 固定为 **HT MCS3 LGI**（`esp_now_set_peer_rate_config`：
+  `WIFI_PHY_MODE_HT20` + `WIFI_PHY_RATE_MCS3_LGI`，20MHz 下 26 Mbps，长保护间隔 800ns，
+  距离/穿墙更稳；WiFi 协议位显式含 11N（`esp_wifi_set_protocol`，LONG_RANGE 关闭时为 11B/G/N）
 - 中断到 `esp_now_send` 的延迟 = 一次上下文切换 + 最长 19B 拷贝，典型几十微秒
 - `esp_now_send` 和 HMAC 都不是 ISR-safe，所以 ISR 只投递事件
 - counter 在**发完之后**才自增并重建缓存，接收方看到的 counter 严格递增且与 HMAC 一致
@@ -148,20 +152,55 @@ ESP32 作为从机，不返回 `OK`/`ERROR` 文本，而是直接发 HMI 控件�
 | `AT+CHSTAT=<A-E>,<p>` / `AT+QCHSTAT=<A-E>` | `Warning.txt=""` / NG；查询回 `?M.val`=channel bit（0=关,1=开） | AT 参数 p 与 channel bit 相反：p=1→bit=0 关闭（控件 ?M.val=0 ⇔ AT=1 ⇔ bit=0） |
 | `AT+CHPWR=<A-E>,<0-9>,<0-2>` / `AT+QCHPWR=<A-E>` | `Warning.txt=""` / NG；查询回 `?R.val=<coarse>` + `?F.val=<fine>`（原值） | |
 | `AT+GRO=<0\|1>` / `AT+GRO?` | `Warning.txt=""` / NG；查询回 `GRO.val=!gro`（控件 1 ⇔ AT+GRO=0 ⇔ gro=0） | AT 参数即协议 gro bit：gro=0 精简包 14B（不传 output level），gro=1 完整包 19B |
-| `AT+LAMP=<A-E>,<1\|2>` / `AT+QLAMP=<A-E>` | `Warning.txt=\"\"` / NG；查询回 `L?.txt=\"on\"`/`\"off\"` | 1=造型灯开，2=造型灯关；lamp 只在 RAM 中，重启清零不持久化 |
+| `AT+LAMP=<A-E>,<1\|0>` / `AT+QLAMP=<A-E>` | `Warning.txt=\"\"` / NG；查询回 `L?.txt=\"on\"`/`\"off\"` | 1=造型灯开，0=造型灯关；lamp 只在 RAM 中，重启清零不持久化 |
 | `AT+PRELOAD=<1-5>` | `Warning.txt=\"\"` / NG（槽位超限）；NVS 读预设到 RAM 的 ch（onoff/coarse/fine），lamp 不受影响，触发重建帧缓存 | 预设与 `chcfg` 是两套独立 NVS key（`pre0`-`pre4`） |
 | `AT+PRESAVE=<1-5>` | `Warning.txt=\"\"` / NG（槽位超限）；当前 ch 快照写入对应预设 slot（lamp 清零） | 只写 `preN`，不影响 `chcfg` |
+| `AT+SCAN` | 立即回 `Warning.txt=\"Scanning\"`；扫描完成后回 `Warning.txt=\"<ch1>,<ch2>,<ch3>\"`（最空闲三个信道） | 异步扫描，见 §6.1；扫描期间广播暂停 |
 
 - 不支持的指令（`=?` 格式查询、未知指令、裸 `AT`）：`Warning.txt="UNK command"`
 - HMI 发来的指令以 `\r\n` 结尾，ESP32 **不回显**；回给 HMI 的每条控件指令单独以 `0xFF 0xFF 0xFF` 结尾
 - `AT+TEST` 判定顺序：`epoch(12bit)==0xFFF && counter==0xFF` → `counter runout`；A-E 全关 → `channel off`；否则发一帧 → 清空 Warning
 - 每条 set 指令修改配置后触发 `rebuild_frame_cache()`（锁外、AT 任务上下文重算 HMAC）
 
+### 6.1 AT+SCAN 信道扫描（`channel_scan.c`，三阶段 + RSSI 加权）
+
+```
+AT+SCAN ──► 立即 Warning.txt="Scanning" ──► 后台扫描任务（优先级 2，栈 8KB）
+   阶段A 802.11: promiscuous 扫描全部 22 个协议信道（2.4G ch1-13 + 5G 36/40/44/48/149/153/157/161/165）
+              每信道 set_channel → 稳定 10ms → 清零 → 驻留 500ms，按帧 RSSI 加权累计 busy
+   阶段B BLE:    初始化 BT controller(BLE-only)+Bluedroid → 全频段广播扫描 500ms（duplicate 过滤）
+              → 停扫描并 deinit；广播包总权重均匀摊到 2.4G ch1-13
+   阶段C 15.4:   esp_ieee802154 enable + promiscuous，ch11-26 各驻留 30ms
+              → 每帧按中心频率 2350+5k MHz 映射回最近的 WiFi 信道累计
+   合并排序: busy(ch) = busy_80211(ch) + ble(ch) + dot15(ch)；2.4G 按 |Δch|≤4 重叠窗口求和，
+              5G 不受 BLE/15.4 影响；按 busy 升序（并列按信道号升序）取前 3
+              → 恢复原信道 → 回调先发 Warning.txt="ch1,ch2,ch3"，最后发 tsw 255,1 解锁 HMI
+```
+
+- **RSSI 权重**（256 级查表 `rssi+128` → 权重，回调内一次查表一次加法）：≥-50dBm→8，
+  -65~-50→4，-75~-65→2，-85~-75→1，<-85→0（贴近底噪忽略）；BLE adv 权重系数 α=2，
+  802.15.4 帧系数 β=1。rssi≥0（含 HCI 127 无效值）按 0 处理
+- 802.11 promiscuous 回调按帧实际接收信道 `rx_ctrl.channel` 归属计数，切信道残留帧不串信道；
+  802.15.4 的 rx_done_cb 在 ISR 上下文（IRAM_ATTR），只做查表+累加
+- C5 的 2.4GHz radio 被 WiFi/BLE/802.15.4 时分共用，三阶段串行、每阶段只切换一次协议模式；
+  阶段 B/C 期间 WiFi 保持 started 走软件共存仲裁（需 `CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y`）
+- 扫描期间暂停广播：`g_channel_scan_active` 置 1，GPIO ISR 触发在 `espnow_trigger_broadcast()`
+  入口直接丢弃（单字节 volatile 读，ISR 安全）；`AT+TEST` 与 `AT+RADIO=` 写操作返回
+  `Warning.txt="Scanning"`（RADIO 拒写防止扫描期间被改信道打断扫描）
+- 全程约 22×510ms + 500ms + 16×35ms ≈ 12.3s；重复发 `AT+SCAN`（扫描中）直接回 `Warning.txt="Scanning"`
+- HMI 交互：HMI 发 `AT+SCAN` 时自行 `tsw 255,0` 锁定触摸；扫描完成后 ESP32 按
+  `Warning.txt="ch1,ch2,ch3"` → `tsw 255,1` 的顺序回发（先结果后解锁，见 ATProtocol.md §14）
+- 依赖：`main/CMakeLists.txt` 增加 `bt ieee802154`；`sdkconfig.defaults` 开启
+  `CONFIG_BT_ENABLED=y` + `CONFIG_BTDM_CTRL_MODE_BLE_ONLY=y`（Bluedroid host，BLE-only controller），
+  首次编译前需 `idf.py reconfigure` 让蓝牙配置生效
+
 ## 7. 编译注意事项
 
 - `idf.py reconfigure` 或 menuconfig 确认 `ESPNOW_DEFAULT_PSK` 为 20 字符 Base62（默认 `aB3xY9kL2mN8pQ5rT7wZ`）；sdkconfig 残留旧 32 字符值会被代码安全截断，但应更新
 - ESP-IDF 6.1.1 + mbedTLS 3.6：HMAC 只能用 PSA（`psa/crypto.h`），`app_main` 已调 `psa_crypto_init()`
 - ESP32-C5 单核 RISC-V，`portENTER_CRITICAL` 即关中断
+- **AT+SCAN 的蓝牙/分区依赖**（见 `sdkconfig.defaults`）：`CONFIG_BT_ENABLED=y` + `CONFIG_BTDM_CTRL_MODE_BLE_ONLY=y`（Bluedroid host）+ `CONFIG_BT_BLE_42_FEATURES_SUPPORTED=y`（`esp_ble_gap_start/stop_scanning` 属于 4.2 API，C5 默认关闭；与 BLE 5.0 互斥，已关）+ `CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y`。开启蓝牙后固件约 1.6MB，超过内置 single-app 分区表的 1MB factory 分区，因此改用自定义 `partitions.csv`。硬件为 **ESP32-C5-HF4（内置 4MB flash，无外挂）**：`CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y`，factory 分区 0x3F0000。**分区表/flash 容量变化后首次烧录需 `idf.py erase_flash` 再 `idf.py flash`，否则旧分区表残留会导致启动异常**
+- 后续若 flash 吃紧，可把 Bluedroid 换成 NimBLE（`CONFIG_BT_NIMBLE_ENABLED=y`），能省数百 KB，但阶段 B 的代码要改用 NimBLE 的 `ble_gap` 接口
 
 ## 8. 待办（未实现）
 

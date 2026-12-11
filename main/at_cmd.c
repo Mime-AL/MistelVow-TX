@@ -1,4 +1,5 @@
 #include "at_cmd.h"
+#include "channel_scan.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/uart.h"
@@ -154,6 +155,9 @@ static void cmd_devid(const char *arg, char op)
 static void cmd_radio(const char *arg, char op)
 {
     if (op == '=') {
+        /* Changing the radio channel mid-scan would corrupt the scan
+         * (the scan task owns the channel during a dwell window). */
+        if (channel_scan_is_active()) { warn_msg("Scanning"); return; }
         char freq_s[8], ch_s[8];
         if (arg == NULL || sscanf(arg, "%7[^,],%7s", freq_s, ch_s) != 2) { warn_ng(); return; }
         int freq = parse_int(freq_s);
@@ -219,6 +223,9 @@ static void cmd_cont(void)
 static void cmd_test(void)
 {
     bool runout, chan_off;
+
+    /* Broadcasting is paused while a channel scan is running */
+    if (channel_scan_is_active()) { warn_msg("Scanning"); return; }
 
     /* Critical section: only read state for the checks */
     portENTER_CRITICAL(s_lock);
@@ -341,7 +348,7 @@ static void cmd_gro(const char *arg, char op)
 }
 
 /* AT+LAMP=<ch>,<on/off> / AT+QLAMP=<ch>
- * AT parameter: 1 = lamp on, 2 = lamp off (per ATProtocol.md).
+ * AT parameter: 1 = lamp on, 0 = lamp off (per ATProtocol.md).
  * Internal lamp field: 1 = on, 0 = off. Lamp is RAM-only (not persisted).
  * Query writes L?.txt = "on" / "off". */
 static void cmd_lamp(const char *arg, bool query)
@@ -357,15 +364,15 @@ static void cmd_lamp(const char *arg, bool query)
         hmi_cmd("L%c.txt=\"%s\"", 'A' + idx, lamp ? "on" : "off");
         return;
     }
-    /* AT+LAMP=<ch>,<1|2> */
+    /* AT+LAMP=<ch>,<1|0> */
     char ch_s[8], onoff_s[8];
     if (arg == NULL || sscanf(arg, "%7[^,],%7s", ch_s, onoff_s) != 2) { warn_ng(); return; }
     int idx = parse_ch_letter(ch_s[0]);
     if (idx < 0 || strlen(ch_s) != 1) { warn_ng(); return; }
     int p = parse_int(onoff_s);
-    if (p != 1 && p != 2) { warn_ng(); return; }
+    if (p != 0 && p != 1) { warn_ng(); return; }
     portENTER_CRITICAL(s_lock);
-    s_cfg->ch[idx].lamp = (uint8_t)(p == 1 ? 1 : 0);
+    s_cfg->ch[idx].lamp = (uint8_t)p;
     portEXIT_CRITICAL(s_lock);
     notify_cfg_changed();
     warn_clear();
@@ -443,6 +450,34 @@ static void cmd_psk(const char *arg, char op)
     }
 }
 
+/* AT+SCAN — async 802.11 channel scan (see docs/ATProtocol.md §14).
+ * Immediately reports Warning.txt="Scanning"; when the scan finishes the
+ * scan task calls scan_done_cb in its own context, which reports the three
+ * most idle channels as Warning.txt="ch1,ch2,ch3". While scanning,
+ * broadcasting is paused (ISR triggers dropped, AT+TEST refused) and
+ * AT+RADIO writes are refused so the radio channel is not disturbed. */
+static void scan_done_cb(const int best[SCAN_BEST_COUNT], void *ctx)
+{
+    (void)ctx;
+    char msg[24];
+    snprintf(msg, sizeof(msg), "%d,%d,%d", best[0], best[1], best[2]);
+    /* Report the result first, then unlock: the HMI locks its own touch
+     * input (tsw 255,0) when it sends AT+SCAN and expects the unlock
+     * (tsw 255,1) as the last command after the scan result. */
+    warn_msg(msg);
+    hmi_cmd("tsw 255,1");
+}
+
+static void cmd_scan(void)
+{
+    if (channel_scan_is_active()) { warn_msg("Scanning"); return; }
+    if (channel_scan_start(scan_done_cb, NULL) == ESP_OK) {
+        warn_msg("Scanning");
+    } else {
+        warn_msg("scan error");
+    }
+}
+
 /* ---------- parser ---------- */
 
 static void process_at(char *line)
@@ -501,6 +536,7 @@ static void process_at(char *line)
     else if (strcmp(name, "LAMP") == 0)     cmd_lamp(arg, is_q);
     else if (strcmp(name, "PRELOAD") == 0)  cmd_preload(arg, op);
     else if (strcmp(name, "PRESAVE") == 0)  cmd_presave(arg, op);
+    else if (strcmp(name, "SCAN") == 0 && op == 'N') cmd_scan();
     else warn_unk();
 }
 

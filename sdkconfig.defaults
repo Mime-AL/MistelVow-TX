@@ -1,0 +1,19 @@
+# AT+SCAN phase B needs the BLE controller + Bluedroid host (BLE-only mode),
+# phase C uses the ieee802154 component. WiFi/BLE/802.15.4 share the 2.4 GHz
+# radio on ESP32-C5, so software coexistence must be enabled.
+# BLE 4.2 features must be on for esp_ble_gap_start_scanning/stop_scanning
+# (they are #if BLE_42_FEATURE_SUPPORT), and BLE 5.0 must be off (mutually
+# exclusive with 4.2 in Bluedroid).
+CONFIG_BT_ENABLED=y
+CONFIG_BTDM_CTRL_MODE_BLE_ONLY=y
+CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
+CONFIG_BT_BLE_42_FEATURES_SUPPORTED=y
+# CONFIG_BT_BLE_50_FEATURES_SUPPORTED is not set
+
+# Custom partition table: factory app partition enlarged to 0x1F0000 so the
+# firmware (with Bluedroid BLE host enabled for AT+SCAN) fits in 2MB flash.
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# ESP32-C5-HF4 has 4MB in-package flash (no external flash)
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y

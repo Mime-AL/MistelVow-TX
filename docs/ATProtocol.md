@@ -186,19 +186,34 @@ AT+PRESAVE=8
 Warning.txt="Parameter NG"  //槽位超限
 ```
 
-### 12. AT+LAMP族 (操作造型灯)
-- `AT+LAMP=<ch>,<on/off>`：设置，频道号（A-E），`<on/off>=<1/2>`,1为开启，2为关闭
+### 13. AT+LAMP族 (操作造型灯)
+- `AT+LAMP=<ch>,<on/off>`：设置，频道号（A-E），`<on/off>=<1/0>`,1为开启，0为关闭
 - `AT+QLAMP=<ch>`：专用查询,开关写`L?.txt`
 - 交互样例
 ```
 //写操作
 AT+LAMP=A,1
 Warning.txt=""
+AT+LAMP=A,0   //造型灯关
+Warning.txt=""
 AT+LAMP=F,1
 Warning.txt="Parameter NG"  //频道号超限
+AT+LAMP=A,2
+Warning.txt="Parameter NG"  //开关参数只能是 0/1
 //读操作
 AT+QLAMP=A
 LA.txt="on"  //造型灯开
+```
+
+### 14. AT+SCAN （扫描模式）
+- `AT+SCAN`: 执行802.11信道扫描,返回最空闲的三个信道
+- 发送SCAN指令后HMI自锁，停用触摸功能，需要ESP32解锁
+- 交互样例
+```
+AT+SCAN
+Warning.txt="Scanning" //扫描中
+Warning.txt="10,36,157"  //扫描结果
+tsw 255,1
 ```
 
 ## 四、要点说明

@@ -37,6 +37,7 @@
 #include "nvs_storage.h"
 #include "broadcast.h"
 #include "at_cmd.h"
+#include "channel_scan.h"
 
 static const char *TAG = "espnow_example";
 
@@ -69,9 +70,13 @@ static void wifi_init(uint8_t channel)
     ESP_ERROR_CHECK(esp_wifi_start());
     ESP_ERROR_CHECK(esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE));
 
+    /* 11n (HT) must be enabled for the MCS rates used by ESPNOW.
+     * Long-range (LR) only when Kconfig asks for it. */
+    uint8_t protocol = WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N;
 #if CONFIG_ESPNOW_ENABLE_LONG_RANGE
-    ESP_ERROR_CHECK(esp_wifi_set_protocol(ESPNOW_WIFI_IF, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N | WIFI_PROTOCOL_LR));
+    protocol |= WIFI_PROTOCOL_LR;
 #endif
+    ESP_ERROR_CHECK(esp_wifi_set_protocol(ESPNOW_WIFI_IF, protocol));
 }
 
 /* Rebuild the pre-computed frame cache from current s_cfg.
@@ -140,6 +145,9 @@ static void after_send(void)
 void IRAM_ATTR espnow_trigger_broadcast(void)
 {
     if (s_trig_queue == NULL) return;
+    /* Broadcasting is paused while AT+SCAN is running: drop the trigger
+     * (single atomic byte load, ISR-safe). */
+    if (channel_scan_is_active()) return;
     BaseType_t higher_prio_woke = pdFALSE;
     uint8_t evt = 1;
     xQueueSendFromISR(s_trig_queue, &evt, &higher_prio_woke);
@@ -202,6 +210,17 @@ static esp_err_t espnow_init(void)
     peer.encrypt  = false;
     memcpy(peer.peer_addr, s_broadcast_mac, ESP_NOW_ETH_ALEN);
     ESP_ERROR_CHECK(esp_now_add_peer(&peer));
+
+    /* Send all ESPNOW broadcasts at HT MCS3 with long GI (802.11n HT20,
+     * 26 Mbps @ 20 MHz). LGI = 800 ns guard interval: slightly lower rate
+     * than SGI, much more robust at distance / through obstacles. */
+    wifi_tx_rate_config_t rate_cfg = {
+        .phymode = WIFI_PHY_MODE_HT20,
+        .rate    = WIFI_PHY_RATE_MCS3_LGI,
+        .ersu    = false,
+        .dcm     = false,
+    };
+    ESP_ERROR_CHECK(esp_now_set_peer_rate_config(s_broadcast_mac, &rate_cfg));
 
     /* Highest-priority task so ISR trigger is serviced with minimal latency */
     xTaskCreate(espnow_broadcast_task, "espnow_bcast", 4096, NULL,
