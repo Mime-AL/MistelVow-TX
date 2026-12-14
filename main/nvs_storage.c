@@ -256,13 +256,6 @@ esp_err_t nvs_storage_load_all(device_cfg_t *cfg, const uint8_t default_psk[PSK_
     ret = nvs_storage_get_u8(NVS_KEY_WIFI_CH, &cfg->wifi_ch, CONFIG_ESPNOW_CHANNEL);
     if (ret != ESP_OK) return ret;
 
-    ret = nvs_storage_get_u8(NVS_KEY_GRO, &cfg->gro, 0);
-    if (ret != ESP_OK) return ret;
-
-    /* flash is RAM-only: trigger-flash (0) is the normal state, never
-     * loaded from NVS. Config-transfer frames set it to 1 at runtime. */
-    cfg->flash = 0;
-
     ret = nvs_storage_get_chcfg(cfg->ch);
     if (ret != ESP_OK) return ret;
 
@@ -271,9 +264,9 @@ esp_err_t nvs_storage_load_all(device_cfg_t *cfg, const uint8_t default_psk[PSK_
         cfg->ch[i].lamp = 0;
     }
 
-    ESP_LOGI(TAG, "Config loaded: devid=%d epoch=%lu counter=%d freq=%d ch=%d gro=%d",
+    ESP_LOGI(TAG, "Config loaded: devid=%d epoch=%lu counter=%d freq=%d ch=%d",
              cfg->devid, (unsigned long)cfg->epoch, cfg->counter,
-             cfg->freq, cfg->wifi_ch, cfg->gro);
+             cfg->freq, cfg->wifi_ch);
     return ESP_OK;
 }
 
@@ -297,9 +290,6 @@ esp_err_t nvs_storage_save_all(const device_cfg_t *cfg)
     if (ret != ESP_OK) return ret;
 
     ret = nvs_storage_set_u8(NVS_KEY_WIFI_CH, cfg->wifi_ch);
-    if (ret != ESP_OK) return ret;
-
-    ret = nvs_storage_set_u8(NVS_KEY_GRO, cfg->gro);
     if (ret != ESP_OK) return ret;
 
     ret = nvs_storage_set_chcfg(cfg->ch);

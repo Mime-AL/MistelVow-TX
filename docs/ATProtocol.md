@@ -96,6 +96,7 @@ cont.val=128  //第1历元的128次广播
 ### 6. AT+TEST（执行测试）
 
 - `AT+TEST` → 正常支持清空warning，异常写Warning
+- 执行一个引闪的参数广播
 - 失败原因：`counter runout`（计数器耗尽）, `channel off`（所有通道关闭）
 - 交互样例
 ```
@@ -149,18 +150,20 @@ AT+BATT?
 BATT.txt="100%"
 ```
 
-### 10. AT+GRO (设置协议 gro bit，即载荷是否传输 output level)
+### 10. AT+GRO ***弃用***（gro bit 由实际传输决定）
 
-- `AT+GRO=<gro>`：设置，参数**就是协议 gro bit**：`0` = 载荷不传输 output level（精简包 4B+10B=14 字节）；`1` = 传输 output level（完整包 9B+10B=19 字节）
-- `AT+GRO?`：查询当前值，写 GRO.val，**变量与 AT 设置相反**：控件 `GRO.val=1` ⇔ `AT+GRO=0` ⇔ gro=0（不传 output level）；`GRO.val=0` ⇔ `AT+GRO=1` ⇔ gro=1（完整包）
+- `AT+GRO` / `AT+GRO?` 不再支持，统一响应 `Warning.txt="UNK command"`
+- 协议 gro bit（bit24）不再是可配置项，由实际传输决定：
+  - ISR 触发 → **无参数引闪广播**：gro=0（精简包 4B+10B=14 字节），flash=0
+  - `AT+TEST` → **引闪带参数广播**：gro=1（完整包 9B+10B=19 字节），flash=0
+  - 收到 `AT+SENDPWR`、`AT+LAMP=`、`AT+PRELOAD=`、`AT+CHPWR=`、`AT+CHSTAT=` 的设置包 → **非引闪带参数广播**：gro=1（完整包 19 字节），flash=1
+- ESP32 侧只缓存 ISR 触发包（gro=0 精简帧）；带参数广播在发送时现场构帧
 - 交互样例
 ```
-//写操作（控件置 1 时 HMI 发 AT+GRO=0 → gro=0，精简包不传 output level）
 AT+GRO=0
-Warning.txt=""
-//读操作
+Warning.txt="UNK command"
 AT+GRO?
-GRO.val=1  //控件显示 1，对应 gro=0，载荷不传输 output level
+Warning.txt="UNK command"
 ```
 
 ### 11. AT+PRELOAD (读取预设)
@@ -216,14 +219,19 @@ Warning.txt="10,36,157"  //扫描结果
 tsw 255,1
 ```
 
+### 15. AT+SENDPWR （传输参数）
+- `AT+SENDPWR`: 发送一个非引闪的参数广播
+- 交互逻辑与`AT+TEST`相同
+
 ## 四、要点说明
 
 - 三种指令语义固定：`AT+XXX=<值>` 设置，`AT+XXX?` 查询值。
 - 仅 CHSTAT、CHPWR 因查询必须带频道号，保留 `AT+QCHSTAT=<ch>` / `AT+QCHPWR=<ch>` 专用查询，`Q` 前缀专用于此类带参查询。
 - 频率与信道互锁：`AT+RADIO=<freq>,<ch>` 必须同时设置且组合合法（见下表），单独改一个必定 `Parameter NG`。物理频道 A-E 用于 CHSTAT/CHPWR，与 RADIO 的 wifi 信道是不同概念。
 - 参数校验：非法参数返回 `Warning.txt="Parameter NG"`（参数非法）。参数正确则操作`Warning.txt=""`
-- 不支持的指令（`AT+XXX=?` 格式查询、未知指令、裸 `AT`）统一响应 `Warning.txt="UNK command"`
-- 广播帧 bit30（从1计第31bit，Channel state 之后）为闪光状态位：`0`=触发闪光（引闪器正常工作状态），`1`=不闪光（用于开关造型灯、精简包传输配置设功率等场景）
+- 不支持的指令（`AT+XXX=?` 格式查询、未知指令、裸 `AT`、已弃用的 `AT+GRO`）统一响应 `Warning.txt="UNK command"`
+- 广播帧 bit24 为 gro bit：`0`=精简包不传 output level（14 字节），`1`=完整包传 output level（19 字节）；由实际传输决定（见 §10），不作为配置保存
+- 广播帧 bit30（从1计第31bit，Channel state 之后）为闪光状态位：`0`=触发闪光（ISR 触发、`AT+TEST`），`1`=不闪光（`AT+SENDPWR` 及各设置包触发的配置传输广播：`AT+LAMP=`、`AT+PRELOAD=`、`AT+CHPWR=`、`AT+CHSTAT=`）
 - CH output level 每字节位布局：高 2 bit = 精调功率 fine（0-2），中间 1 bit = 造型灯开关 lamp（1=开，0=关），低 5 bit = 粗调功率 coarse（0-9）
 - 造型灯（lamp）不持久化：每次启动所有造型灯默认关闭，仅在内存中保持
 - 可用的频率与信道组合

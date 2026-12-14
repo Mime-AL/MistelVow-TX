@@ -50,7 +50,9 @@ menu "Example Configuration"
         help
             Maximum ESPNOW frame size, unit: byte.
             Protocol: short payload 4B + 10B hash = 14B; full payload 9B + 10B hash = 19B.
-            Kept for compatibility; the actual frame length is decided by GRO at runtime.
+            Kept for compatibility; the actual frame length is decided by the
+            transmission kind at runtime (ISR strobe = 14B, parameter
+            broadcast = 19B).
 
     config ESPNOW_ENABLE_LONG_RANGE
         bool "Enable Long Range"

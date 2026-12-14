@@ -17,3 +17,7 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 
 # ESP32-C5-HF4 has 4MB in-package flash (no external flash)
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+
+# Keep WiFi modem power save off: it adds latency to the first ESP-NOW
+# broadcast after idle (ISR trigger path).
+# CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE is not set

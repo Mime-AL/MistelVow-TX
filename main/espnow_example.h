@@ -23,9 +23,10 @@
 
 #define ESPNOW_QUEUE_SIZE           6
 
-/* Trigger one broadcast frame. ISR-safe: call from a GPIO interrupt handler.
- * The frame is built and sent by the highest-priority broadcast task,
- * so latency = one context switch + cfg snapshot + HMAC, not a poll delay. */
+/* Trigger one ISR-strobe broadcast frame (short, gro=0 flash=0).
+ * ISR-safe: call from a GPIO interrupt handler. The frame is pre-computed
+ * and cached; the ISR only posts an event, and the highest-priority
+ * broadcast task sends the cached frame — no HMAC on the hot path. */
 void espnow_trigger_broadcast(void);
 
 #endif /* ESPNOW_EXAMPLE_H */

@@ -1,5 +1,6 @@
 #include "at_cmd.h"
 #include "channel_scan.h"
+#include "broadcast.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/uart.h"
@@ -24,12 +25,13 @@ static const char *TAG = "at_cmd";
 
 static device_cfg_t *s_cfg = NULL;
 static portMUX_TYPE *s_lock = NULL;
-static at_test_send_fn s_test_send = NULL;
+static at_broadcast_fn s_broadcast = NULL;
 static at_cfg_changed_fn s_cfg_changed = NULL;
+static at_channel_update_fn s_channel_update = NULL;
 
-void at_cmd_set_test_sender(at_test_send_fn fn)
+void at_cmd_set_broadcast_sender(at_broadcast_fn fn)
 {
-    s_test_send = fn;
+    s_broadcast = fn;
 }
 
 void at_cmd_set_cfg_changed_cb(at_cfg_changed_fn fn)
@@ -37,11 +39,28 @@ void at_cmd_set_cfg_changed_cb(at_cfg_changed_fn fn)
     s_cfg_changed = fn;
 }
 
-/* Notify main to rebuild the pre-computed frame cache.
+void at_cmd_set_channel_updater(at_channel_update_fn fn)
+{
+    s_channel_update = fn;
+}
+
+/* Notify main to rebuild the pre-computed ISR frame cache.
  * Called OUTSIDE the critical section, in AT task context. */
 static void notify_cfg_changed(void)
 {
     if (s_cfg_changed) s_cfg_changed();
+}
+
+/* After a config-set command (AT+SENDPWR, AT+LAMP=, AT+PRELOAD=, AT+CHPWR=,
+ * AT+CHSTAT=): transmit one non-strobe parameter broadcast (gro=1, flash=1)
+ * so receivers get the new settings without triggering a flash.
+ * On send success the callback already did counter++ and rebuilt the ISR
+ * cache; on failure (e.g. scan running) rebuild the cache here so it still
+ * matches the new cfg. Called OUTSIDE the critical section, AT task context. */
+static void send_config_broadcast(void)
+{
+    if (s_broadcast && s_broadcast(1, 1) > 0) return;
+    notify_cfg_changed();
 }
 
 /* ---------- helpers ---------- */
@@ -167,6 +186,11 @@ static void cmd_radio(const char *arg, char op)
         s_cfg->freq = (uint8_t)freq;
         s_cfg->wifi_ch = (uint8_t)ch;
         portEXIT_CRITICAL(s_lock);
+        /* Apply the new channel immediately (WiFi primary channel + ESPNOW
+         * broadcast peer), so the next broadcast goes out on it. */
+        if (s_channel_update && s_channel_update((uint8_t)ch) != ESP_OK) {
+            ESP_LOGE(TAG, "apply channel %d failed", ch);
+        }
         notify_cfg_changed();
         warn_clear();
     } else if (op == '?') {
@@ -220,7 +244,12 @@ static void cmd_cont(void)
     hmi_cmd("cont.val=%d", cnt);
 }
 
-static void cmd_test(void)
+/* Shared send logic for AT+TEST and AT+SENDPWR.
+ *   AT+TEST    -> strobe WITH parameters   (gro=1, flash=0)
+ *   AT+SENDPWR -> non-strobe WITH parameters (gro=1, flash=1)
+ * Failure reasons are the same for both: "counter runout", "channel off",
+ * or "Scanning" while a channel scan is running. */
+static void cmd_broadcast(uint8_t gro, uint8_t flash)
 {
     bool runout, chan_off;
 
@@ -245,14 +274,27 @@ static void cmd_test(void)
         return;
     }
 
-    /* Outside the critical section: send the pre-built cached frame.
-     * The callback also increments counter and rebuilds the cache. */
-    int sent = s_test_send ? s_test_send() : -1;
+    /* Outside the critical section: build and send one frame of the
+     * requested kind. The callback also increments counter and rebuilds
+     * the ISR frame cache. */
+    int sent = s_broadcast ? s_broadcast(gro, flash) : -1;
     if (sent > 0) {
         warn_clear();
     } else {
         warn_msg("send error");
     }
+}
+
+/* AT+TEST — trigger-flash broadcast WITH parameters (gro=1, flash=0) */
+static void cmd_test(void)
+{
+    cmd_broadcast(1, 0);
+}
+
+/* AT+SENDPWR — non-flash parameter broadcast (gro=1, flash=1) */
+static void cmd_sendpwr(void)
+{
+    cmd_broadcast(1, 1);
 }
 
 /* AT+CHSTAT=<ch>,<p> / AT+QCHSTAT=<ch>
@@ -284,7 +326,7 @@ static void cmd_chstat(const char *arg, bool query)
     portENTER_CRITICAL(s_lock);
     s_cfg->ch[idx].onoff = (uint8_t)(p ? 0 : 1);
     portEXIT_CRITICAL(s_lock);
-    notify_cfg_changed();
+    send_config_broadcast();
     warn_clear();
 }
 
@@ -315,37 +357,14 @@ static void cmd_chpwr(const char *arg, bool query)
     s_cfg->ch[idx].coarse = (uint8_t)coarse;
     s_cfg->ch[idx].fine   = (uint8_t)fine;
     portEXIT_CRITICAL(s_lock);
-    notify_cfg_changed();
+    send_config_broadcast();
     warn_clear();
 }
 
-/* AT+GRO=<0|1> / AT+GRO?
- * The AT parameter IS the protocol gro bit, stored as-is:
- *   AT+GRO=0 → gro=0 → payload omits output levels (short frame 4B+10B=14B)
- *   AT+GRO=1 → gro=1 → full frame with output levels (9B+10B=19B)
- * The HMI control is the complement of the AT value:
- *   GRO.val=1  ⇔  AT+GRO=0  ⇔  gro=0
- *   GRO.val=0  ⇔  AT+GRO=1  ⇔  gro=1
- * so the query writes GRO.val = !gro. */
-static void cmd_gro(const char *arg, char op)
-{
-    if (op == '=') {
-        int v = parse_int(arg);
-        if (v != 0 && v != 1) { warn_ng(); return; }
-        portENTER_CRITICAL(s_lock);
-        s_cfg->gro = (uint8_t)v;
-        portEXIT_CRITICAL(s_lock);
-        notify_cfg_changed();
-        warn_clear();
-    } else if (op == '?') {
-        portENTER_CRITICAL(s_lock);
-        int v = s_cfg->gro;
-        portEXIT_CRITICAL(s_lock);
-        hmi_cmd("GRO.val=%d", v ? 0 : 1);
-    } else {
-        warn_unk();
-    }
-}
+/* AT+GRO is deprecated (see docs/ATProtocol.md §10): the gro bit is no
+ * longer a stored setting — it is decided by the actual transmission
+ * (ISR trigger -> gro=0 short strobe; parameter broadcasts -> gro=1).
+ * AT+GRO / AT+GRO? fall through to "UNK command". */
 
 /* AT+LAMP=<ch>,<on/off> / AT+QLAMP=<ch>
  * AT parameter: 1 = lamp on, 0 = lamp off (per ATProtocol.md).
@@ -374,7 +393,7 @@ static void cmd_lamp(const char *arg, bool query)
     portENTER_CRITICAL(s_lock);
     s_cfg->ch[idx].lamp = (uint8_t)p;
     portEXIT_CRITICAL(s_lock);
-    notify_cfg_changed();
+    send_config_broadcast();
     warn_clear();
 }
 
@@ -402,7 +421,7 @@ static void cmd_preload(const char *arg, char op)
         /* lamp is not part of the preset: keep current RAM value */
     }
     portEXIT_CRITICAL(s_lock);
-    notify_cfg_changed();
+    send_config_broadcast();
     warn_clear();
 }
 
@@ -433,6 +452,11 @@ static void cmd_psk(const char *arg, char op)
         portENTER_CRITICAL(s_lock);
         memcpy(s_cfg->psk, arg, PSK_LEN);
         portEXIT_CRITICAL(s_lock);
+        /* Re-import the cached HMAC key BEFORE rebuilding the frame cache,
+         * so the rebuilt ISR frame is signed with the new PSK. */
+        if (bcast_hmac_set_key(s_cfg->psk) != ESP_OK) {
+            ESP_LOGE(TAG, "HMAC key import failed");
+        }
         notify_cfg_changed();
         warn_clear();
     } else if (op == '?') {
@@ -530,9 +554,9 @@ static void process_at(char *line)
     else if (strcmp(name, "EPOCHADD") == 0 && op == 'N') cmd_epochadd();
     else if (strcmp(name, "CONT") == 0 && (op == '?' || op == 'N')) cmd_cont();
     else if (strcmp(name, "TEST") == 0 && op == 'N') cmd_test();
+    else if (strcmp(name, "SENDPWR") == 0 && op == 'N') cmd_sendpwr();
     else if (strcmp(name, "CHSTAT") == 0)   cmd_chstat(arg, is_q);
     else if (strcmp(name, "CHPWR") == 0)    cmd_chpwr(arg, is_q);
-    else if (strcmp(name, "GRO") == 0)      cmd_gro(arg, op);
     else if (strcmp(name, "LAMP") == 0)     cmd_lamp(arg, is_q);
     else if (strcmp(name, "PRELOAD") == 0)  cmd_preload(arg, op);
     else if (strcmp(name, "PRESAVE") == 0)  cmd_presave(arg, op);

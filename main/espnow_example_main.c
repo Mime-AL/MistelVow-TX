@@ -10,9 +10,12 @@
 /*
    - Only SENDS broadcast ESPNOW frames (all receive code removed).
    - Broadcast is triggered by an external interrupt (ISR), not polled.
-   - The frame (payload + HMAC hash) is PRE-COMPUTED and cached in RAM.
-     The ISR path only does: xQueueSendFromISR -> task wakes ->
-     esp_now_send(cached frame). No HMAC is computed on the ISR path.
+   - Only the ISR-trigger frame (short strobe, gro=0 flash=0) is
+     PRE-COMPUTED and cached in RAM. The ISR path only does:
+     xQueueSendFromISR -> task wakes -> esp_now_send(cached frame).
+     No HMAC is computed on the ISR path.
+   - Parameter broadcasts (AT+TEST, AT+SENDPWR, AT config-set commands)
+     are built on the fly in task context (gro=1), with flash bit per kind.
    - The cache is rebuilt (HMAC re-computed in task context) only when
      parameters change: after each send (counter++), or after an AT
      command modifies the config.
@@ -47,8 +50,10 @@ static QueueHandle_t s_trig_queue = NULL;
 /* Spinlock protecting s_cfg (single-core C5: critical section = IRQs off) */
 static portMUX_TYPE s_cfg_lock = portMUX_INITIALIZER_UNLOCKED;
 
-/* Pre-computed frame cache, protected by s_frame_lock.
- * The ISR-triggered path sends this directly — no HMAC on the hot path. */
+/* Pre-computed ISR-trigger frame cache, protected by s_frame_lock.
+ * Always the short strobe frame (gro=0, flash=0, 14 bytes).
+ * The ISR-triggered path sends this directly — no HMAC on the hot path.
+ * Parameter broadcasts (gro=1) are built on the fly, not cached. */
 static portMUX_TYPE s_frame_lock = portMUX_INITIALIZER_UNLOCKED;
 static uint8_t s_frame[BCAST_FRAME_MAX];
 static int s_frame_len = 0;
@@ -79,7 +84,8 @@ static void wifi_init(uint8_t channel)
     ESP_ERROR_CHECK(esp_wifi_set_protocol(ESPNOW_WIFI_IF, protocol));
 }
 
-/* Rebuild the pre-computed frame cache from current s_cfg.
+/* Rebuild the pre-computed ISR-trigger frame cache from current s_cfg.
+ * The cached frame is always the short strobe frame (gro=0, flash=0).
  * Called in TASK context only (HMAC is not ISR-safe and takes time).
  * Safe to call from AT task or broadcast task. */
 static void rebuild_frame_cache(void)
@@ -93,7 +99,7 @@ static void rebuild_frame_cache(void)
     portEXIT_CRITICAL(&s_cfg_lock);
 
     /* Compute frame (HMAC) outside the critical section */
-    int len = bcast_build_frame(&snap, tmp);
+    int len = bcast_build_frame(&snap, 0, 0, tmp);
     if (len <= 0) {
         ESP_LOGE(TAG, "Frame build failed");
         return;
@@ -120,13 +126,23 @@ static int send_cached_frame(void)
 
     if (len <= 0) return -1;
 
-    ESP_LOGI(TAG, "Broadcast frame_len=%d epoch=%lu counter=%d gro=%d",
-             len, (unsigned long)s_cfg.epoch, s_cfg.counter, s_cfg.gro);
-
+    /* Hot path: send FIRST, log after. UART output on the ISR-triggered
+     * path would delay esp_now_send by milliseconds at 115200 baud.
+     * esp_now_send copies the data internally before returning, so buf is
+     * safe to reuse once the call returns. */
     if (esp_now_send(s_broadcast_mac, buf, len) != ESP_OK) {
         ESP_LOGE(TAG, "Send error");
         return -1;
     }
+
+    uint32_t epoch;
+    uint8_t counter;
+    portENTER_CRITICAL(&s_cfg_lock);
+    epoch = s_cfg.epoch;
+    counter = s_cfg.counter;
+    portEXIT_CRITICAL(&s_cfg_lock);
+    ESP_LOGI(TAG, "Broadcast cached ISR frame len=%d epoch=%lu counter=%d",
+             len, (unsigned long)epoch, counter);
     return len;
 }
 
@@ -138,6 +154,37 @@ static void after_send(void)
     s_cfg.counter = (uint8_t)(s_cfg.counter + 1);
     portEXIT_CRITICAL(&s_cfg_lock);
     rebuild_frame_cache();
+}
+
+/* Build and send ONE frame of the given kind in task context (HMAC ok here).
+ * Used by AT+TEST (gro=1, flash=0 strobe with parameters), AT+SENDPWR and
+ * AT config-set commands (gro=1, flash=1 config transfer, no flash).
+ * On success the counter is incremented and the ISR frame cache rebuilt.
+ * Returns frame length (>0) or -1 on error / while a scan is running. */
+static int send_frame(uint8_t gro, uint8_t flash)
+{
+    /* Broadcasting is paused while a channel scan is running */
+    if (channel_scan_is_active()) return -1;
+
+    device_cfg_t snap;
+    uint8_t tmp[BCAST_FRAME_MAX];
+
+    portENTER_CRITICAL(&s_cfg_lock);
+    memcpy(&snap, &s_cfg, sizeof(snap));
+    portEXIT_CRITICAL(&s_cfg_lock);
+
+    int len = bcast_build_frame(&snap, gro, flash, tmp);
+    if (len <= 0) return -1;
+
+    /* Send first, log after (same reasoning as the ISR hot path). */
+    if (esp_now_send(s_broadcast_mac, tmp, len) != ESP_OK) {
+        ESP_LOGE(TAG, "Send error");
+        return -1;
+    }
+    ESP_LOGI(TAG, "Broadcast frame len=%d epoch=%lu counter=%d gro=%d flash=%d",
+             len, (unsigned long)snap.epoch, snap.counter, gro, flash);
+    after_send();   /* counter++ + rebuild ISR cache */
+    return len;
 }
 
 /* ISR-safe trigger: call from GPIO interrupt handler to send one broadcast.
@@ -163,8 +210,8 @@ static void espnow_broadcast_task(void *pvParameter)
 {
     uint8_t evt;
 
-    ESP_LOGI(TAG, "Broadcast task ready (devid=%d epoch=%lu gro=%d)",
-             s_cfg.devid, (unsigned long)s_cfg.epoch, s_cfg.gro);
+    ESP_LOGI(TAG, "Broadcast task ready (devid=%d epoch=%lu)",
+             s_cfg.devid, (unsigned long)s_cfg.epoch);
 
     while (xQueueReceive(s_trig_queue, &evt, portMAX_DELAY) == pdTRUE) {
         send_cached_frame();   /* hot path: no HMAC, just esp_now_send */
@@ -172,14 +219,42 @@ static void espnow_broadcast_task(void *pvParameter)
     }
 }
 
-/* AT+TEST: send the cached frame once, same as an ISR trigger */
-static int test_send_cached(void)
+/* Apply a new working channel immediately (AT+RADIO=): switch the WiFi
+ * primary channel, then update the broadcast peer's channel so the next
+ * esp_now_send goes out on the new channel. Called in AT task context,
+ * outside any lock; refused while a scan is running (checked by caller). */
+static esp_err_t apply_radio_channel(uint8_t ch)
 {
-    int len = send_cached_frame();
-    if (len > 0) {
-        after_send();
+    esp_err_t err = esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_wifi_set_channel(%d) failed: %s", ch, esp_err_to_name(err));
+        return err;
     }
-    return len;
+
+    esp_now_peer_info_t peer;
+    memset(&peer, 0, sizeof(peer));
+    peer.channel  = ch;
+    peer.ifidx    = ESPNOW_WIFI_IF;
+    peer.encrypt  = false;
+    memcpy(peer.peer_addr, s_broadcast_mac, ESP_NOW_ETH_ALEN);
+    err = esp_now_mod_peer(&peer);
+    if (err == ESP_ERR_ESPNOW_NOT_FOUND) {
+        err = esp_now_add_peer(&peer);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "update broadcast peer channel failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    /* Re-assert the fixed TX rate (HT20 MCS3 LGI); peer modification should
+     * not drop it, but this only runs on AT+RADIO= so the cost is irrelevant. */
+    wifi_tx_rate_config_t rate_cfg = {
+        .phymode = WIFI_PHY_MODE_HT20,
+        .rate    = WIFI_PHY_RATE_MCS3_LGI,
+        .ersu    = false,
+        .dcm     = false,
+    };
+    return esp_now_set_peer_rate_config(s_broadcast_mac, &rate_cfg);
 }
 
 static esp_err_t espnow_init(void)
@@ -254,9 +329,12 @@ void app_main(void)
     size_t psk_str_len = strnlen(CONFIG_ESPNOW_DEFAULT_PSK, PSK_LEN);
     memcpy(default_psk, CONFIG_ESPNOW_DEFAULT_PSK, psk_str_len);
     ESP_ERROR_CHECK(nvs_storage_load_all(&s_cfg, default_psk));
-    ESP_LOGI(TAG, "Config: devid=%d epoch=%lu counter=%d freq=%d ch=%d gro=%d PSK=%.6s...",
+    /* Import the PSK as the cached HMAC key once; AT+PSK= re-imports it.
+     * Must happen after psa_crypto_init() and before the first frame build. */
+    ESP_ERROR_CHECK(bcast_hmac_set_key(s_cfg.psk));
+    ESP_LOGI(TAG, "Config: devid=%d epoch=%lu counter=%d freq=%d ch=%d PSK=%.6s...",
              s_cfg.devid, (unsigned long)s_cfg.epoch, s_cfg.counter,
-             s_cfg.freq, s_cfg.wifi_ch, s_cfg.gro, s_cfg.psk);
+             s_cfg.freq, s_cfg.wifi_ch, s_cfg.psk);
 
     wifi_init(s_cfg.wifi_ch);
     espnow_init();
@@ -264,9 +342,12 @@ void app_main(void)
     /* Pre-compute the first frame so the ISR path never computes HMAC */
     rebuild_frame_cache();
 
-    /* AT+TEST sends the cached frame; AT config changes rebuild the cache */
-    at_cmd_set_test_sender(test_send_cached);
+    /* AT+TEST / AT+SENDPWR / AT config-set commands send one frame of the
+     * requested kind via send_frame(); AT config changes rebuild the ISR
+     * frame cache */
+    at_cmd_set_broadcast_sender(send_frame);
     at_cmd_set_cfg_changed_cb(rebuild_frame_cache);
+    at_cmd_set_channel_updater(apply_radio_channel);
 
     /* Start AT command interface on external UART1 (IO3 TX / IO4 RX, 115200 8N1);
      * UART0 console remains the debug terminal */

@@ -43,11 +43,14 @@ typedef struct {
     uint8_t  devid;          // 4 bit，0-15
     uint8_t  freq;           // 24 或 5（GHz）
     uint8_t  wifi_ch;        // WiFi 信道号
-    uint8_t  gro;            // 0/1：载荷是否带功率（4B 精简 / 9B 完整）
-    uint8_t  flash;          // 帧内 bit30：0=触发闪光（正常），1=不闪光（配置传输）；RAM only，默认 0
     ch_cfg_t ch[5];          // A-E 通道：{onoff, coarse 0-9, fine 0-2, lamp 0/1}
 } device_cfg_t;
 ```
+
+**gro / flash 不再是配置项**：帧内 bit24（gro）与 bit30（flash）由实际传输决定——
+ISR 触发 → gro=0, flash=0（精简引闪包 14B，唯一被预计算缓存的帧）；
+`AT+TEST` → gro=1, flash=0（引闪带参数 19B）；
+`AT+SENDPWR` / `AT+LAMP=` / `AT+PRELOAD=` / `AT+CHPWR=` / `AT+CHSTAT=` 设置包 → gro=1, flash=1（非引闪带参数 19B，发送时现场构帧）。`AT+GRO` 已弃用（响应 `UNK command`）。`gro` 也已从 NVS 中移除。
 
 **lamp 不持久化**：`ch_cfg_t.lamp` 只在 RAM 中有效，`nvs_storage_load_all()` 每次启动强制清零，`nvs_storage_set_chcfg()` 写 NVS 前将 lamp 清零，重启后所有造型灯默认关闭。
 
@@ -63,7 +66,6 @@ typedef struct {
 | `devid` | u8 | 设备 ID 0-15 |
 | `freq` | u8 | 24 或 5 |
 | `wich` | u8 | WiFi 信道号 |
-| `gro` | u8 | 0/1 是否带功率载荷 |
 | `chcfg` | blob 20B | 5 × `{onoff, coarse, fine, lamp}`（写入 NVS 时 lamp 被清零，不持久化） |
 | `pre0`–`pre4` | blob 20B ×5 | 5 组预设（slot 1-5），每组 5 × `{onoff, coarse, fine, lamp}`，lamp 写入时清零；与 `chcfg` 独立维护 |
 
@@ -72,25 +74,27 @@ typedef struct {
 MSB 优先打包（`bcast_put_bits` 按 bit 偏移写入）：
 
 ```
-完整载荷 9B (72 bit, GRO=1):              精简载荷 4B (32 bit, GRO=0):
+完整载荷 9B (72 bit, gro=1):              精简载荷 4B (32 bit, gro=0):
   Byte1  bit  0- 3  Device ID (4)           相同字段
          bit  4- 7  Epoch 高 4 bit
   Byte2  bit  8-15  Epoch 低 8 bit（共 12 bit）
   Byte3  bit 16-23  Counter (8)
   Byte4  bit 24-31  Channel state + flash (8)
-              bit24    = GRO（是否带功率）
+              bit24    = gro（是否带功率，由实际传输决定，见下）
               bit25-29 = CH A-E 开关
-              bit30    = flash：0=触发闪光（正常引闪），1=不闪光（配置传输：开关造型灯/精简包设功率）
+              bit30    = flash：0=触发闪光（ISR 触发、AT+TEST），1=不闪光（配置传输）
               bit31    = 恒为 0
-  Byte5  bit 32-39  CH A output level 1B [fine:2|lamp:1|coarse:5]   ← 仅 GRO=1
+  Byte5  bit 32-39  CH A output level 1B [fine:2|lamp:1|coarse:5]   ← 仅 gro=1
   Byte6  bit 40-47  CH B output level 1B [fine:2|lamp:1|coarse:5]
   Byte7  bit 48-55  CH C output level 1B [fine:2|lamp:1|coarse:5]
   Byte8  bit 56-63  CH D output level 1B [fine:2|lamp:1|coarse:5]
   Byte9  bit 64-71  CH E output level 1B [fine:2|lamp:1|coarse:5]
 
 hash: HMAC-SHA256(PSK, 实际载荷) 取前 10 字节，追加在载荷之后
-传输长度: GRO=0 → 14 字节（4+10，HMAC 从 Byte5 开始）；GRO=1 → 19 字节（9+10，HMAC 从 Byte10 开始）
+传输长度: gro=0 → 14 字节（4+10，HMAC 从 Byte5 开始）；gro=1 → 19 字节（9+10，HMAC 从 Byte10 开始）
 ```
+
+- gro/flash 由实际传输决定，不存配置：ISR 触发 = gro0/flash0（14B 精简引闪包，**唯一预计算缓存的帧**）；AT+TEST = gro1/flash0（19B 引闪带参数）；AT+SENDPWR 及 AT+LAMP=/PRELOAD=/CHPWR=/CHSTAT= 设置包 = gro1/flash1（19B 非引闪配置传输，任务上下文现场构帧）
 
 - output level 每字节位布局：高 2 bit = fine（精调 0-2），中间 1 bit = lamp（造型灯，1=开 0=关），低 5 bit = coarse（粗调 0-9，原 6 bit 缩减为 5 bit）
 - flash 位（bit30）：该设备为闪光灯引闪器，触发闪光（bit=0）是正常广播状态；传输配置而不闪光时置 1（用于开关造型灯、精简包设置功率等场景）
@@ -101,15 +105,18 @@ hash: HMAC-SHA256(PSK, 实际载荷) 取前 10 字节，追加在载荷之后
 
 ## 5. ISR 触发的实时广播
 
-帧在参数确定期间**预计算并缓存**（`s_frame[19B]`），中断路径上零 HMAC 计算：
+**只有 ISR 触发帧**（精简引闪包 gro=0 flash=0，14B）在参数确定期间**预计算并缓存**（`s_frame`），中断路径上零 HMAC 计算；带参数广播（gro=1，AT+TEST / AT+SENDPWR / 配置设置包）在任务上下文现场构帧发送：
 
 ```
 GPIO ISR ──► espnow_trigger_broadcast()        [IRAM_ATTR, ISR-safe]
               │  xQueueSendFromISR + portYIELD_FROM_ISR
               ▼
 最高优先级任务 (configMAX_PRIORITIES-1)
-  ├─ send_cached_frame()     热路径：临界区拷贝最长 19B 缓存 → esp_now_send，无 HMAC
+  ├─ send_cached_frame()     热路径：临界区拷贝 14B 缓存 → esp_now_send，无 HMAC
   └─ after_send()            counter++（临界区）→ rebuild_frame_cache()（任务上下文算 HMAC，为下次准备）
+
+AT 任务路径（AT+TEST gro1/flash0；AT+SENDPWR、AT+LAMP=、AT+PRELOAD=、AT+CHPWR=、AT+CHSTAT= 为 gro1/flash1）:
+  send_frame(gro, flash)  快照 cfg → bcast_build_frame（现场 HMAC）→ esp_now_send → after_send()
 ```
 
 - **空口速率**：ESP-NOW 广播 peer 固定为 **HT MCS3 LGI**（`esp_now_set_peer_rate_config`：
@@ -147,20 +154,21 @@ ESP32 作为从机，不返回 `OK`/`ERROR` 文本，而是直接发 HMI 控件�
 | `AT+RADIO=<24\|5>,<ch>` / `AT+RADIO?` | `Warning.txt=""` / NG；查询回 `Freq.txt="2.4G"\|"5G"` + `Band.txt="<ch>"` | 频率与信道互锁：24(2.4GHz)→ch 1-13，5(5GHz)→36,40,44,48,149,153,157,161,165，组合非法 NG |
 | `AT+EPOCHADD` | 成功：`Epc.val=<新epoch>` + `Warning.txt=""`；epoch 低 12 位全 1 时 `Warning.txt="counter runout"` | epoch++ 并刷新 Epc 控件 |
 | `AT+CONT?` | `Epc.val=<epoch>` + `cont.val=<counter>` | |
-| `AT+TEST` | `Warning.txt=""`；失败 `Warning.txt="counter runout"` / `"channel off"` | **实际发送一帧广播**（走缓存路径） |
+| `AT+TEST` | `Warning.txt=""`；失败 `Warning.txt="counter runout"` / `"channel off"` | **实际发送一帧引闪带参数广播**（gro=1, flash=0, 19B，现场构帧） |
+| `AT+SENDPWR` | 同 `AT+TEST` | **发送一帧非引闪带参数广播**（gro=1, flash=1, 19B，现场构帧） |
 | `AT+BATT?` | `BATT.txt="100%"` | 电量百分比，暂未接 ADC，固定 100 |
 | `AT+CHSTAT=<A-E>,<p>` / `AT+QCHSTAT=<A-E>` | `Warning.txt=""` / NG；查询回 `?M.val`=channel bit（0=关,1=开） | AT 参数 p 与 channel bit 相反：p=1→bit=0 关闭（控件 ?M.val=0 ⇔ AT=1 ⇔ bit=0） |
 | `AT+CHPWR=<A-E>,<0-9>,<0-2>` / `AT+QCHPWR=<A-E>` | `Warning.txt=""` / NG；查询回 `?R.val=<coarse>` + `?F.val=<fine>`（原值） | |
-| `AT+GRO=<0\|1>` / `AT+GRO?` | `Warning.txt=""` / NG；查询回 `GRO.val=!gro`（控件 1 ⇔ AT+GRO=0 ⇔ gro=0） | AT 参数即协议 gro bit：gro=0 精简包 14B（不传 output level），gro=1 完整包 19B |
+| `AT+GRO` / `AT+GRO?` | `Warning.txt=\"UNK command\"` | **已弃用**：gro bit 由实际传输决定（ISR=0 精简 14B，带参数广播=1 完整 19B），见 §4/§5 |
 | `AT+LAMP=<A-E>,<1\|0>` / `AT+QLAMP=<A-E>` | `Warning.txt=\"\"` / NG；查询回 `L?.txt=\"on\"`/`\"off\"` | 1=造型灯开，0=造型灯关；lamp 只在 RAM 中，重启清零不持久化 |
 | `AT+PRELOAD=<1-5>` | `Warning.txt=\"\"` / NG（槽位超限）；NVS 读预设到 RAM 的 ch（onoff/coarse/fine），lamp 不受影响，触发重建帧缓存 | 预设与 `chcfg` 是两套独立 NVS key（`pre0`-`pre4`） |
 | `AT+PRESAVE=<1-5>` | `Warning.txt=\"\"` / NG（槽位超限）；当前 ch 快照写入对应预设 slot（lamp 清零） | 只写 `preN`，不影响 `chcfg` |
 | `AT+SCAN` | 立即回 `Warning.txt=\"Scanning\"`；扫描完成后回 `Warning.txt=\"<ch1>,<ch2>,<ch3>\"`（最空闲三个信道） | 异步扫描，见 §6.1；扫描期间广播暂停 |
 
-- 不支持的指令（`=?` 格式查询、未知指令、裸 `AT`）：`Warning.txt="UNK command"`
+- 不支持的指令（`=?` 格式查询、未知指令、裸 `AT`、已弃用的 `AT+GRO`）：`Warning.txt="UNK command"`
 - HMI 发来的指令以 `\r\n` 结尾，ESP32 **不回显**；回给 HMI 的每条控件指令单独以 `0xFF 0xFF 0xFF` 结尾
-- `AT+TEST` 判定顺序：`epoch(12bit)==0xFFF && counter==0xFF` → `counter runout`；A-E 全关 → `channel off`；否则发一帧 → 清空 Warning
-- 每条 set 指令修改配置后触发 `rebuild_frame_cache()`（锁外、AT 任务上下文重算 HMAC）
+- `AT+TEST` / `AT+SENDPWR` 判定顺序：`epoch(12bit)==0xFFF && counter==0xFF` → `counter runout`；A-E 全关 → `channel off`；否则发一帧（TEST: gro=1/flash=0；SENDPWR: gro=1/flash=1）→ 清空 Warning
+- 每条 set 指令修改配置后：`AT+LAMP=`/`AT+PRELOAD=`/`AT+CHPWR=`/`AT+CHSTAT=` 会额外发一帧非引闪带参数广播（gro=1/flash=1，成功时广播回调内已 counter++ 并重建缓存）；其余 set 指令只触发 `rebuild_frame_cache()`（锁外、AT 任务上下文重算 HMAC，缓存只含 ISR 精简帧 gro=0/flash=0）
 
 ### 6.1 AT+SCAN 信道扫描（`channel_scan.c`，三阶段 + RSSI 加权）
 

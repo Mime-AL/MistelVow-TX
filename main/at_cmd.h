@@ -8,20 +8,37 @@
 extern "C" {
 #endif
 
-/* Callback used by AT+TEST to send one broadcast frame.
- * Sends the pre-built frame cache; no locking needed inside.
- * Returns frame length sent (>0) or <=0 on error. */
-typedef int (*at_test_send_fn)(void);
+/* Callback used by AT+TEST / AT+SENDPWR / AT config-set commands to send
+ * one broadcast frame of the requested kind. gro/flash select the variant:
+ *   gro=1, flash=0 : AT+TEST — strobe (trigger flash) WITH parameters (19B)
+ *   gro=1, flash=1 : AT+SENDPWR / AT+LAMP= / AT+PRELOAD= / AT+CHPWR= /
+ *                   AT+CHSTAT= — non-strobe config transfer WITH parameters (19B)
+ * (The ISR-trigger frame gro=0/flash=0 is pre-computed and cached by main;
+ * it is not sent through this callback.)
+ * The callback builds the frame from the current cfg in task context
+ * (HMAC is fine there); on success it also increments the counter and
+ * rebuilds the ISR frame cache. Returns frame length sent (>0) or <=0
+ * on error / while a scan is running. */
+typedef int (*at_broadcast_fn)(uint8_t gro, uint8_t flash);
 
 /* Callback invoked (in AT task context, outside any lock) whenever a
- * config parameter has been changed — used to rebuild the frame cache. */
+ * config parameter has been changed — used to rebuild the ISR frame cache. */
 typedef void (*at_cfg_changed_fn)(void);
 
-/* Register the test-frame sender (called from main after espnow init) */
-void at_cmd_set_test_sender(at_test_send_fn fn);
+/* Callback invoked (in AT task context, outside any lock) after AT+RADIO=
+ * accepted a new (freq, channel): applies the new WiFi channel immediately
+ * (esp_wifi_set_channel + ESPNOW peer channel update). Returns ESP_OK on
+ * success. */
+typedef esp_err_t (*at_channel_update_fn)(uint8_t ch);
+
+/* Register the broadcast sender (called from main after espnow init) */
+void at_cmd_set_broadcast_sender(at_broadcast_fn fn);
 
 /* Register the config-changed callback (called from main) */
 void at_cmd_set_cfg_changed_cb(at_cfg_changed_fn fn);
+
+/* Register the channel-update callback (called from main) */
+void at_cmd_set_channel_updater(at_channel_update_fn fn);
 
 /* Start the AT command task on the external UART1 port
  * (IO3 = TX, IO4 = RX, 115200 8N1). The ESP32 is the slave: it sends no

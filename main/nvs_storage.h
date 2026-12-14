@@ -17,7 +17,6 @@ extern "C" {
 #define NVS_KEY_DEVID       "devid"     /* u8, 0-15 */
 #define NVS_KEY_FREQ        "freq"      /* u8, 24 or 5 */
 #define NVS_KEY_WIFI_CH     "wich"      /* u8, wifi channel number */
-#define NVS_KEY_GRO         "gro"       /* u8, 0/1 — whether to include power levels */
 #define NVS_KEY_CHCFG       "chcfg"     /* blob, 5 x ch_cfg_t */
 #define NVS_KEY_PRESET_BASE "pre"       /* pre0..pre4: 5 preset slots (slot 1-5), each blob 5 x ch_cfg_t */
 
@@ -45,8 +44,9 @@ typedef struct {
     uint8_t  devid;                     /* device ID, 0-15 */
     uint8_t  freq;                      /* working frequency: 24 or 5 (GHz) */
     uint8_t  wifi_ch;                   /* wifi channel number */
-    uint8_t  gro;                       /* 0/1: include power levels in broadcast payload */
-    uint8_t  flash;                     /* flash bit in frame: 0 = trigger flash (normal), 1 = no flash (config transfer) */
+    /* gro / flash are NOT stored here: the gro bit is decided by the actual
+     * transmission (ISR trigger -> gro=0 short strobe; parameter broadcasts ->
+     * gro=1), and the flash bit is set per transmission (0=strobe, 1=config). */
     ch_cfg_t ch[NUM_CHANNELS];          /* per-channel (A-E) on/off + power + lamp */
 } device_cfg_t;
 
