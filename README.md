@@ -1,120 +1,103 @@
-| Supported Targets | ESP32 | ESP32-C2 | ESP32-C3 | ESP32-C5 | ESP32-C6 | ESP32-C61 | ESP32-S2 | ESP32-S3 |
-| ----------------- | ----- | -------- | -------- | -------- | -------- | --------- | -------- | -------- |
+# MistelVow-TX
 
-# ESPNOW Example
+ESP32-C5 ESP-NOW 广播发射端 —— 无线引闪器发射机固件。
 
-(See the README.md file in the upper level 'examples' directory for more information about examples.)
+基于 ESP-IDF 的 ESP-NOW 广播发射工程：GPIO 中断触发实时引闪广播，AT 指令经 UART 配置设备参数，全部配置存于 NVS。接收端见 [MistelVow-RX](https://github.com/Mime-AL/MistelVow-RX)。
 
-This example shows how to use ESPNOW of wifi. Example does the following steps:
+| 支持芯片 | ESP32-C5 |
+| -------- | -------- |
 
-* Start WiFi.
-* Initialize ESPNOW.
-* Register ESPNOW sending or receiving callback function.
-* Add ESPNOW peer information.
-* Send and receive ESPNOW data.
+## 功能特性
 
-This example need at least two ESP devices:
+- **ISR 触发实时广播**：GPIO 中断调用 `espnow_trigger_broadcast()`，精简引闪包（14B）已预计算缓存，中断路径零 HMAC 计算，延迟仅几十微秒
+- **应用层 HMAC-SHA256 鉴权**：20 字符 Base62 PSK 作为 HMAC key（PSA Crypto），链路层不加密（广播不支持），10 字节 hash 附在载荷之后
+- **双格式广播帧**：精简引闪包 14B（gro=0，ISR 触发）/ 完整带参包 19B（gro=1，AT+TEST、AT+SENDPWR 及配置设置包现场构帧）
+- **AT 指令集**：UART1（IO3=TX, IO4=RX, 115200 8N1），覆盖 PSK / DEVID / RADIO / EPOCH / 通道开关功率 / 造型灯 / 预设 / 电量 / 信道扫描
+- **AT+SCAN 三阶段信道扫描**：802.11 promiscuous + BLE + 802.15.4，RSSI 加权，返回最空闲三个信道
+- **NVS 持久化**：5 组预设（pre0–pre4）+ 当前配置（chcfg），造型灯（lamp）不持久化，重启清零
+- **空口速率**：HT20 MCS3 LGI（26 Mbps），穿墙更稳
 
-* In order to get the MAC address of the other device, Device1 firstly send broadcast ESPNOW data with 'state' set as 0.
-* When Device2 receiving broadcast ESPNOW data from Device1 with 'state' as 0, adds Device1 into the peer list.
-  Then start sending broadcast ESPNOW data with 'state' set as 1.
-* When Device1 receiving broadcast ESPNOW data with 'state' as 1, compares the local magic number with that in the data.
-  If the local one is bigger than that one, stop sending broadcast ESPNOW data and starts sending unicast ESPNOW data to Device2.
-* If Device2 receives unicast ESPNOW data, also stop sending broadcast ESPNOW data.
+## 硬件
 
-In practice, if the MAC address of the other device is known, it's not required to send/receive broadcast ESPNOW data first,
-just add the device into the peer list and send/receive unicast ESPNOW data.
+- **ESP32-C5-HF4**（内置 4MB flash，无外挂）
+- 自定义分区表 `partitions.csv`（factory 0x3F0000），首次烧录需 `idf.py erase_flash`
+- UART1 外置串口屏（HMI）：IO3=TX, IO4=RX；UART0 保留为调试终端
 
-There are a lot of "extras" on top of ESPNOW data, such as type, state, sequence number, CRC and magic in this example. These "extras" are
-not required to use ESPNOW. They are only used to make this example to run correctly. However, it is recommended that users add some "extras"
-to make ESPNOW data more safe and more reliable.
-
-## How to use example
-
-### Configure the project
+## 目录结构
 
 ```
-idf.py menuconfig
+├── main/
+│   ├── espnow_example_main.c   主逻辑：NVS → WiFi → ESP-NOW → ISR 广播任务 + AT 任务
+│   ├── espnow_example.h        WiFi mode 宏 + espnow_trigger_broadcast() 对外接口
+│   ├── broadcast.h/c           广播帧打包（载荷 + HMAC-SHA256）
+│   ├── at_cmd.h/c              UART AT 指令解析器
+│   ├── channel_scan.h/c        AT+SCAN 三阶段信道扫描
+│   ├── nvs_storage.h/c         NVS 键值对 load/save
+│   ├── Kconfig.projbuild       编译期默认配置（默认 PSK、信道等）
+│   └── CMakeLists.txt
+├── docs/
+│   ├── Implementation.md       实现文档（架构 / 协议 / 存储 / 触发机制）
+│   ├── ATProtocol.md           AT 指令协议完整说明
+│   └── BroadcastProtocol.xlsx  广播帧格式
+├── partitions.csv              自定义分区表
+└── sdkconfig.defaults          默认配置（BT BLE-only、SW coexist、4MB flash）
 ```
 
-* Set WiFi mode (station or SoftAP) under Example Configuration Options.
-* Set ESPNOW primary master key under Example Configuration Options.
-  This parameter must be set to the same value for sending and recving devices.
-* Set ESPNOW local master key under Example Configuration Options.
-  This parameter must be set to the same value for sending and recving devices.
-* Set Channel under Example Configuration Options.
-  The sending device and the recving device must be on the same channel.
-* Set Send count and Send delay under Example Configuration Options.
-* Set Send len under Example Configuration Options.
-* Set Enable Long Range Options.
-  When this parameter is enabled, the ESP32 device will send data at the PHY rate of 512Kbps or 256Kbps
-  then the data can be transmitted over long range between two ESP32 devices.
+## 编译烧录
 
-### Build and Flash
-
-Build the project and flash it to the board, then run monitor tool to view serial output:
-
-```
-idf.py -p PORT flash monitor
+```bash
+idf.py set-target esp32c5
+idf.py menuconfig        # 确认 ESPNOW_DEFAULT_PSK 为 20 字符 Base62
+idf.py erase_flash       # 分区表变化后首次烧录必须擦除
+idf.py flash monitor
 ```
 
-(To exit the serial monitor, type ``Ctrl-]``.)
+ESP-IDF 6.1.1+，HMAC 走 PSA Crypto（`psa/crypto.h`）。
 
-See the Getting Started Guide for full steps to configure and use ESP-IDF to build projects.
-
-## Example Output
-
-Here is the example of ESPNOW receiving device console output.
+## 广播帧格式（简要）
 
 ```
-I (898) phy: phy_version: 3960, 5211945, Jul 18 2018, 10:40:07, 0, 0
-I (898) wifi: mode : sta (30:ae:a4:80:45:68)
-I (898) espnow_example: WiFi started
-I (898) ESPNOW: espnow [version: 1.0] init
-I (5908) espnow_example: Start sending broadcast data
-I (6908) espnow_example: send data to ff:ff:ff:ff:ff:ff
-I (7908) espnow_example: send data to ff:ff:ff:ff:ff:ff
-I (52138) espnow_example: send data to ff:ff:ff:ff:ff:ff
-I (52138) espnow_example: Receive 0th broadcast data from: 30:ae:a4:0c:34:ec, len: 200
-I (53158) espnow_example: send data to ff:ff:ff:ff:ff:ff
-I (53158) espnow_example: Receive 1th broadcast data from: 30:ae:a4:0c:34:ec, len: 200
-I (54168) espnow_example: send data to ff:ff:ff:ff:ff:ff
-I (54168) espnow_example: Receive 2th broadcast data from: 30:ae:a4:0c:34:ec, len: 200
-I (54168) espnow_example: Receive 0th unicast data from: 30:ae:a4:0c:34:ec, len: 200
-I (54678) espnow_example: Receive 1th unicast data from: 30:ae:a4:0c:34:ec, len: 200
-I (55668) espnow_example: Receive 2th unicast data from: 30:ae:a4:0c:34:ec, len: 200
+完整载荷 9B (gro=1, 19B 传输):              精简载荷 4B (gro=0, 14B 传输):
+  bit  0- 3  Device ID (4)                   相同字段
+  bit  4-15  Epoch (12)
+  bit 16-23  Counter (8)
+  bit 24-31  Channel state + flash
+             bit24 = gro, bit25-29 = CH A-E 开关,
+             bit30 = flash(0=引闪 1=不引闪), bit31 = 0
+  bit 32-71  CH A-E output level 各 1B        ← 仅 gro=1
+             [fine:2 | lamp:1 | coarse:5]
+
+hash: HMAC-SHA256(PSK, 载荷) 前 10 字节附在载荷之后
 ```
 
-Here is the example of ESPNOW sending device console output.
+详见 `docs/BroadcastProtocol.xlsx` 与 `docs/Implementation.md`。
 
+## AT 指令速览
+
+| 指令 | 说明 |
+| ---- | ---- |
+| `AT+PSK=` / `AT+PSK?` | 设置/查询 20 字符 Base62 PSK |
+| `AT+DEVID=` / `AT+DEVID?` | 设置/查询设备 ID（0-15） |
+| `AT+RADIO=` / `AT+RADIO?` | 设置/查询频率（24/5 GHz）与 WiFi 信道（互锁） |
+| `AT+EPOCHADD` | epoch 自加 |
+| `AT+CONT?` | 查询 epoch + counter |
+| `AT+TEST` | 发一帧引闪带参广播（gro=1, flash=0） |
+| `AT+SENDPWR` | 发一帧非引闪带参广播（gro=1, flash=1） |
+| `AT+BATT?` | 查询电量（暂固定 100%） |
+| `AT+CHSTAT=` / `AT+QCHSTAT=` | 通道 A-E 开关 |
+| `AT+CHPWR=` / `AT+QCHPWR=` | 通道功率（粗调 0-9 / 细调 0-2） |
+| `AT+LAMP=` / `AT+QLAMP=` | 造型灯开关（RAM only，不持久化） |
+| `AT+PRELOAD=` / `AT+PRESAVE=` | 预设读取 / 保存（槽位 1-5） |
+| `AT+SCAN` | 三阶段信道扫描，返回最空闲三个信道 |
+
+ESP32 不返回 `OK`/`ERROR`，直接发 HMI 控件指令，每条以 `0xFF 0xFF 0xFF` 结尾。完整协议见 `docs/ATProtocol.md`。
+
+## 对外触发接口
+
+```c
+#include "espnow_example.h"
+
+void my_gpio_isr(void *arg) {
+    espnow_trigger_broadcast();   // ISR-safe，每次调用发一帧
+}
 ```
-I (915) phy: phy_version: 3960, 5211945, Jul 18 2018, 10:40:07, 0, 0
-I (915) wifi: mode : sta (30:ae:a4:0c:34:ec)
-I (915) espnow_example: WiFi started
-I (915) ESPNOW: espnow [version: 1.0] init
-I (5915) espnow_example: Start sending broadcast data
-I (5915) espnow_example: Receive 41th broadcast data from: 30:ae:a4:80:45:68, len: 200
-I (5915) espnow_example: Receive 42th broadcast data from: 30:ae:a4:80:45:68, len: 200
-I (5925) espnow_example: Receive 44th broadcast data from: 30:ae:a4:80:45:68, len: 200
-I (5935) espnow_example: Receive 45th broadcast data from: 30:ae:a4:80:45:68, len: 200
-I (6965) espnow_example: send data to ff:ff:ff:ff:ff:ff
-I (6965) espnow_example: Receive 46th broadcast data from: 30:ae:a4:80:45:68, len: 200
-I (7975) espnow_example: send data to ff:ff:ff:ff:ff:ff
-I (7975) espnow_example: Receive 47th broadcast data from: 30:ae:a4:80:45:68, len: 200
-I (7975) espnow_example: Start sending unicast data
-I (7975) espnow_example: send data to 30:ae:a4:80:45:68
-I (9015) espnow_example: send data to 30:ae:a4:80:45:68
-I (9015) espnow_example: Receive 48th broadcast data from: 30:ae:a4:80:45:68, len: 200
-I (10015) espnow_example: send data to 30:ae:a4:80:45:68
-I (16075) espnow_example: send data to 30:ae:a4:80:45:68
-I (17075) espnow_example: send data to 30:ae:a4:80:45:68
-I (24125) espnow_example: send data to 30:ae:a4:80:45:68
-```
-
-## Troubleshooting
-
-If ESPNOW data can not be received from another device, maybe the two devices are not
-on the same channel or the primary key and local key are different.
-
-In real application, if the receiving device is in station mode only and it connects to an AP,
-modem sleep should be disabled. Otherwise, it may fail to revceive ESPNOW data from other devices.

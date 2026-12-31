@@ -12,7 +12,7 @@
    - Broadcast is triggered by an external interrupt (ISR), not polled.
    - Only the ISR-trigger frame (short strobe, gro=0 flash=0) is
      PRE-COMPUTED and cached in RAM. The ISR path only does:
-     xQueueSendFromISR -> task wakes -> esp_now_send(cached frame).
+     xTaskNotifyFromISR -> task wakes -> esp_now_send(cached frame).
      No HMAC is computed on the ISR path.
    - Parameter broadcasts (AT+TEST, AT+SENDPWR, AT config-set commands)
      are built on the fly in task context (gro=1), with flash bit per kind.
@@ -26,7 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "freertos/FreeRTOS.h"
-#include "freertos/queue.h"
+#include "freertos/task.h"
 #include "esp_attr.h"
 #include "nvs_flash.h"
 #include "esp_event.h"
@@ -44,8 +44,9 @@
 
 static const char *TAG = "espnow_example";
 
-/* Trigger queue: ISR posts here, broadcast task consumes */
-static QueueHandle_t s_trig_queue = NULL;
+/* Broadcast task handle: the ISR notifies it directly (direct-to-task
+ * notification is lighter on the hot path than a queue). */
+static TaskHandle_t s_bcast_task = NULL;
 
 /* Spinlock protecting s_cfg (single-core C5: critical section = IRQs off) */
 static portMUX_TYPE s_cfg_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -188,16 +189,17 @@ static int send_frame(uint8_t gro, uint8_t flash)
 }
 
 /* ISR-safe trigger: call from GPIO interrupt handler to send one broadcast.
- * The frame is already pre-computed — this path only posts an event. */
+ * The frame is already pre-computed — this path only notifies the task.
+ * The notification value is incremented per trigger so N rapid triggers
+ * are never merged into fewer sends (same semantics as the old queue). */
 void IRAM_ATTR espnow_trigger_broadcast(void)
 {
-    if (s_trig_queue == NULL) return;
+    if (s_bcast_task == NULL) return;
     /* Broadcasting is paused while AT+SCAN is running: drop the trigger
      * (single atomic byte load, ISR-safe). */
     if (channel_scan_is_active()) return;
     BaseType_t higher_prio_woke = pdFALSE;
-    uint8_t evt = 1;
-    xQueueSendFromISR(s_trig_queue, &evt, &higher_prio_woke);
+    xTaskNotifyFromISR(s_bcast_task, 1, eIncrement, &higher_prio_woke);
     if (higher_prio_woke) {
         portYIELD_FROM_ISR();
     }
@@ -208,14 +210,18 @@ void IRAM_ATTR espnow_trigger_broadcast(void)
  * increments counter and rebuilds the cache for the next trigger. */
 static void espnow_broadcast_task(void *pvParameter)
 {
-    uint8_t evt;
-
     ESP_LOGI(TAG, "Broadcast task ready (devid=%d epoch=%lu)",
              s_cfg.devid, (unsigned long)s_cfg.epoch);
 
-    while (xQueueReceive(s_trig_queue, &evt, portMAX_DELAY) == pdTRUE) {
-        send_cached_frame();   /* hot path: no HMAC, just esp_now_send */
-        after_send();          /* counter++ + rebuild cache (HMAC, task context) */
+    for (;;) {
+        /* Block until at least one trigger; returns the accumulated trigger
+         * count and clears the notification value. Each pending trigger
+         * sends exactly one frame (counter++ per send). */
+        uint32_t pending = ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        while (pending--) {
+            send_cached_frame();   /* hot path: no HMAC, just esp_now_send */
+            after_send();          /* counter++ + rebuild cache (HMAC, task context) */
+        }
     }
 }
 
@@ -259,12 +265,6 @@ static esp_err_t apply_radio_channel(uint8_t ch)
 
 static esp_err_t espnow_init(void)
 {
-    s_trig_queue = xQueueCreate(ESPNOW_QUEUE_SIZE, sizeof(uint8_t));
-    if (s_trig_queue == NULL) {
-        ESP_LOGE(TAG, "Create trigger queue fail");
-        return ESP_FAIL;
-    }
-
     /* Initialize ESPNOW — broadcast only, no receive/send callback needed */
     ESP_ERROR_CHECK(esp_now_init());
 
@@ -297,9 +297,13 @@ static esp_err_t espnow_init(void)
     };
     ESP_ERROR_CHECK(esp_now_set_peer_rate_config(s_broadcast_mac, &rate_cfg));
 
-    /* Highest-priority task so ISR trigger is serviced with minimal latency */
-    xTaskCreate(espnow_broadcast_task, "espnow_bcast", 4096, NULL,
-                configMAX_PRIORITIES - 1, NULL);
+    /* Highest-priority task so ISR trigger is serviced with minimal latency.
+     * Keep the handle: the ISR notifies this task directly. */
+    if (xTaskCreate(espnow_broadcast_task, "espnow_bcast", 4096, NULL,
+                    configMAX_PRIORITIES - 1, &s_bcast_task) != pdPASS) {
+        ESP_LOGE(TAG, "Create broadcast task fail");
+        return ESP_FAIL;
+    }
 
     return ESP_OK;
 }

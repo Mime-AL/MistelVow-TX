@@ -21,12 +21,11 @@
 #define ESPNOW_WIFI_IF   WIFI_IF_AP
 #endif
 
-#define ESPNOW_QUEUE_SIZE           6
-
 /* Trigger one ISR-strobe broadcast frame (short, gro=0 flash=0).
  * ISR-safe: call from a GPIO interrupt handler. The frame is pre-computed
- * and cached; the ISR only posts an event, and the highest-priority
- * broadcast task sends the cached frame — no HMAC on the hot path. */
+ * and cached; the ISR only sends a direct-to-task notification, and the
+ * highest-priority broadcast task sends the cached frame — no HMAC and
+ * no queue on the hot path. Each call sends exactly one frame. */
 void espnow_trigger_broadcast(void);
 
 #endif /* ESPNOW_EXAMPLE_H */
